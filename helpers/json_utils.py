@@ -25,7 +25,7 @@ def parse_json(text: str) -> dict:
         raise
 
 
-def call_validated(client, *, model: str, max_tokens: int, prompt: str, validate, errors, attempts: int = 2):
+def call_validated(client, *, model: str, max_tokens: int, prompt: str, validate, errors, attempts: int = 3):
     """call_json, then `validate(data)`. If validation raises one of `errors`, show the model its own
     error and ask again (models vary run to run; one unlucky reply should not end the task)."""
     last = None

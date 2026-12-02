@@ -13,15 +13,19 @@ from typing import Any, Dict, List, Optional
 
 import config
 from helpers.analyse_input import AnalysisError, TaskObject
-from helpers.guardrails import path_matches
-from helpers.json_utils import call_json
+from helpers.guardrails import check_scope, path_matches
+from helpers.json_utils import call_validated
 from helpers.session_memory import SessionMemory, SessionState
+from helpers.tool_registry import ToolSpec, load_registry, resolve_entrypoint
+from helpers.workspace_diff import diff_trees, snapshot_tree
 
 JUDGE_CONFIDENCE = {"normal": 0.70, "tight": 0.85}   # tighter validation for mid-confidence harnesses
 FAILURE_ACTIONS = {"retry", "rollback", "escalate"}
 MAX_FILE_DIFF_CHARS = 4000
 MAX_EVIDENCE_CHARS = 20000
 MAX_DIFFABLE_BYTES = 200_000
+MAX_TEST_RUNS = 3        # test paths the verifier will run on the judge's request
+TEST_TIMEOUT = 60
 
 
 def hard_checks(harness: Dict[str, Any], changed: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -96,13 +100,40 @@ def validate_judgement(data: Dict[str, Any], criteria: List[str]) -> Dict[str, A
     findings = data.get("findings", [])
     if not isinstance(findings, list):
         raise AnalysisError("judgement 'findings' must be a list")
+    matches = data.get("matches_request")
+    if not (isinstance(matches, dict) and isinstance(matches.get("met"), bool) and str(matches.get("evidence", "")).strip()):
+        raise AnalysisError("judgement needs 'matches_request': {\"met\": true|false, \"evidence\": \"...\"}")
     action = data.get("next_action_if_failed")
+    run_tests = data.get("run_tests", [])
+    if not isinstance(run_tests, list) or not all(isinstance(p, str) for p in run_tests):
+        raise AnalysisError("judgement 'run_tests' must be a list of paths")
     return {
         "criteria": [{"criterion": criteria[i], "met": seen[i]["met"], "evidence": seen[i]["evidence"]}
                      for i in range(len(criteria))],
         "confidence": float(conf), "findings": [str(f) for f in findings],
         "failure_action": action if action in FAILURE_ACTIONS else "retry",
+        "run_tests": run_tests[:MAX_TEST_RUNS],
+        "matches_request": {"met": matches["met"], "evidence": str(matches["evidence"])},
     }
+
+
+def run_requested_tests(paths: List[str], harness: Dict[str, Any], registry: Dict[str, ToolSpec],
+                        working_dir: str) -> str:
+    """Run the tests the judge asked for. The verifier, not the executor, runs them, but only on paths
+    the step's own scope allows, so the judge cannot use this to read or run anything else."""
+    spec = registry.get("run_pytest")
+    if spec is None:
+        return "(test running is not available in this setup)"
+    scope = harness["guardrails"]["scope"]
+    view = {**harness, "guardrails": {**harness["guardrails"],
+                                      "scope": {**scope, "allowed_tools": scope["allowed_tools"] + ["run_pytest"]}}}
+    run = resolve_entrypoint(spec.entrypoint)
+    blocks = []
+    for path in paths:
+        refused = check_scope(view, spec, {"path": path}, working_dir)
+        blocks.append(f"== {path} ==\nNOT RUN: {refused}" if refused
+                      else f"== {path} ==\n{run(working_dir, path, timeout_seconds=TEST_TIMEOUT)}")
+    return "\n".join(blocks)
 
 
 def _store(memory: SessionMemory, sid: str, step_id: int, result: Dict[str, Any]) -> Dict[str, Any]:
@@ -121,7 +152,8 @@ def _tool_call_lines(log: Dict[str, Any]) -> str:
     return "\n".join(lines) or "(none)"
 
 
-def verify_step(step_id: int, task: TaskObject, memory: SessionMemory, client, working_dir: str) -> Dict[str, Any]:
+def verify_step(step_id: int, task: TaskObject, memory: SessionMemory, client, working_dir: str,
+                registry: Optional[Dict[str, ToolSpec]] = None) -> Dict[str, Any]:
     """Verify a completed step right after it ran (rule 5).
 
     Returns {verified, next_action: proceed|retry|rollback|escalate, findings, checks, criteria, confidence}.
@@ -152,9 +184,28 @@ def verify_step(step_id: int, task: TaskObject, memory: SessionMemory, client, w
 
     criteria = harness["success_criteria"]
     content = harness["guardrails"].get("content") or {}
+
+    # Where this step sits in the plan: an early step is not expected to satisfy the whole request.
+    steps = ((memory.get(f"session:{sid}:plan") or {}).get("analysis") or {}).get("substeps") or []
+    ordered = sorted(steps, key=lambda s: s["step_id"])
+    later = [s["goal"] for s in ordered if s["step_id"] > step_id]
+    if later:
+        position_note = (f"This is step {step_id} of {len(ordered)}. Steps still to come: "
+                         + "; ".join(later))
+        completeness_note = "Work that those later steps are still due to do does NOT count against it."
+    else:
+        position_note = "This is the FINAL step of the plan."
+        completeness_note = "This is the final step, so together with earlier steps the whole request must now be done."
     prompt = f"""You are an independent verifier. You did not execute this step. Be skeptical:
 the executor's own summary is a claim, not evidence. A criterion is met ONLY if the tool results or
 diffs below show it. If the evidence does not show it, it is not met.
+
+THE USER'S ORIGINAL REQUEST (authoritative, word for word):
+{task.user_prompt}
+{position_note}
+The success criteria below were written by earlier planning stages and may have drifted from this request.
+Separately from the criteria, decide "matches_request": has this step's outcome changed, softened, dropped or
+contradicted anything the user literally asked? {completeness_note}
 
 STEP GOAL: {harness['goal']}
 SUCCESS CRITERIA (by index):
@@ -171,27 +222,57 @@ FILES ACTUALLY CHANGED (diffs):
 
 EXECUTOR'S SUMMARY (unverified claim): {log['final_text']}
 
+TESTS: if a criterion depends on tests passing and the tool calls above do not already show a passing run,
+you may ask the verifier to run test files for you by listing them in "run_tests" (at most {MAX_TEST_RUNS}, paths
+relative to the workspace). You will then be asked for your final judgement with the real results.
+
 Return pure JSON:
 {{
   "criteria": [{{"index": 0, "met": true | false, "evidence": "what in the results/diffs shows this"}}],
+  "matches_request": {{"met": true | false, "evidence": "how the outcome does or does not match the user's words"}},
   "confidence": 0.0-1.0,
   "findings": ["problems or concerns, if any"],
-  "next_action_if_failed": "retry" | "rollback" | "escalate"
+  "next_action_if_failed": "retry" | "rollback" | "escalate",
+  "run_tests": []
 }}
 Include exactly one entry per criterion index."""
+
+    def judge(text: str) -> Dict[str, Any]:
+        return call_validated(client, model=config.VERIFY_MODEL, max_tokens=2000, prompt=text,
+                              validate=lambda d: validate_judgement(d, criteria), errors=AnalysisError)
+
+    tree_before = snapshot_tree(working_dir)
     try:
-        data = call_json(client, model=config.VERIFY_MODEL, max_tokens=2000, prompt=prompt)
-        judged = validate_judgement(data, criteria)
+        judged = judge(prompt)
+        if judged["run_tests"]:
+            report = run_requested_tests(judged["run_tests"], harness, registry if registry is not None else load_registry(),
+                                         working_dir)
+            result["test_runs"] = report
+            stray = [c for c in hard_checks(harness, diff_trees(tree_before, snapshot_tree(working_dir)))
+                     if not c["passed"]]
+            if stray:  # running the tests changed files outside this step's scope
+                result.update(next_action="rollback", findings=["while running tests: " + c["detail"] for c in stray])
+                return _store(memory, sid, step_id, result)
+            judged = judge(f"{prompt}\n\nTEST RUNS YOU REQUESTED (run by the verifier, not by the executor; "
+                           f"treat as trustworthy):\n{report}\n\nGive your FINAL judgement now. Leave run_tests empty.")
     except (AnalysisError, ValueError) as e:
         result["findings"] = [f"verification unusable: {e}"]  # inconclusive -> escalate, never guess
         return _store(memory, sid, step_id, result)
 
     needed = JUDGE_CONFIDENCE[log["validation_mode"]]
     result.update(criteria=judged["criteria"], confidence=judged["confidence"], findings=judged["findings"])
+    result["matches_request"] = judged["matches_request"]
     unmet = [c["criterion"] for c in judged["criteria"] if not c["met"]]
+    mismatch = "outcome does not match the user's original request: " + judged["matches_request"]["evidence"]
     if unmet:
+        # An ordinary failure comes first: the step did not do its own job, so retry or roll back as usual.
         result.update(next_action=judged["failure_action"],
-                      findings=[f"criterion not met: {c}" for c in unmet] + judged["findings"])
+                      findings=[f"criterion not met: {c}" for c in unmet]
+                      + ([mismatch] if not judged["matches_request"]["met"] else []) + judged["findings"])
+    elif not judged["matches_request"]["met"]:
+        # Every criterion is met yet the outcome still deviates from the user's words: the plan itself drifted.
+        # Retrying the same plan cannot fix that, so a human decides.
+        result.update(next_action="escalate", findings=[mismatch] + judged["findings"])
     elif judged["confidence"] < needed:
         result["findings"] = judged["findings"] + [
             f"judge confidence {judged['confidence']:.2f} below the {needed:.2f} required in {log['validation_mode']} mode"]

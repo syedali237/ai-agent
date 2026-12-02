@@ -34,9 +34,11 @@ HARNESS = {
 APPROVE = {"approved": True, "findings": [], "confidence_adjustment": 0.0}
 REJECT = {"approved": False, "findings": [{"severity": "warning", "issue": "too vague", "recommendation": "x"}],
           "confidence_adjustment": 0.0}
-MET = {"criteria": [{"index": 0, "met": True, "evidence": "diff shows it"}], "confidence": 0.9, "findings": []}
+MATCHES = {"met": True, "evidence": "does what the user asked"}
+MET = {"criteria": [{"index": 0, "met": True, "evidence": "diff shows it"}], "confidence": 0.9, "findings": [],
+       "matches_request": MATCHES}
 UNMET = {"criteria": [{"index": 0, "met": False, "evidence": "not in diff"}], "confidence": 0.9,
-         "findings": [], "next_action_if_failed": "retry"}
+         "findings": [], "next_action_if_failed": "retry", "matches_request": MATCHES}
 
 
 def text(t):
@@ -162,3 +164,25 @@ def test_low_confidence_intake_never_reaches_execution(wd):
     client = RoutingClient(intake=[{**INTAKE, "confidence_score": 0.2}])
     assert run_agent_task("???", client, wd, REG)["status"] == "needs_human_review"
     assert client.seen == ["intake"]
+
+
+BAD_HARNESS = {**HARNESS, "validation_checks": []}  # always rejected by the validator
+
+
+def test_unbuildable_harness_triggers_a_replan_instead_of_giving_up(wd):
+    client = RoutingClient(intake=[INTAKE], analysis=[PLAN, PLAN], harness=[BAD_HARNESS] * 3 + [HARNESS],
+                           review=[APPROVE], execution=exec_turns("new"), verify=[MET])
+    result = run_agent_task("fix a.py", client, wd, REG)
+    assert result["status"] == "completed"
+    assert client.seen.count("analysis") == 2 and client.seen.count("harness") == 4
+
+
+def test_harness_that_never_builds_ends_in_human_review_without_executing(wd):
+    client = RoutingClient(intake=[INTAKE], analysis=[PLAN] * 3, harness=[BAD_HARNESS] * 9, review=[],
+                           execution=[], verify=[])
+    memory = SessionMemory()
+    result = run_agent_task("fix a.py", client, wd, REG, memory)
+    assert result["status"] == "needs_human_review" and "harness generation failed" in result["reason"]
+    assert "execution" not in client.seen and "review" not in client.seen
+    assert memory.get_state(result["session_id"]) is SessionState.NEEDS_HUMAN_REVIEW
+    assert open(os.path.join(wd, "src", "a.py")).read() == "old"

@@ -15,7 +15,7 @@ from helpers.session_memory import SessionMemory, SessionState  # noqa: E402
 
 TASK = {
     "task_category": "bug_fix", "target_files": ["a.py"], "success_criteria": ["tests pass"],
-    "constraints": [], "risk_level": "low", "estimated_complexity": 2,
+    "constraints": [], "risk_level": "low", "estimated_complexity": 3,
     "assumptions": [], "confidence_score": 0.9,
 }
 PLAN = {
@@ -89,5 +89,26 @@ def test_run_analysis_low_confidence_escalates():
 def test_run_analysis_invalid_plan_escalates():
     memory = SessionMemory()
     sid = memory.start_session("x")
-    client = FakeClient(json.dumps(TASK), json.dumps({"substeps": []}))
+    bad = json.dumps({"substeps": []})
+    client = FakeClient(json.dumps(TASK), bad, bad, bad)  # two corrective retries, then escalate
     assert run_analysis("x", sid, memory, client)["status"] == "needs_human_review"
+
+
+def test_plan_step_cap_scales_with_complexity():
+    from helpers.analyse_input import max_steps_for
+    assert [max_steps_for(c) for c in (1, 2, 3, 4, 5)] == [1, 1, 3, 6, 6]
+    four = json.loads(json.dumps(PLAN))
+    four["substeps"] = [{**PLAN["substeps"][0], "step_id": i, "dependencies": []} for i in range(1, 5)]
+    with pytest.raises(AnalysisError, match="at most 3"):
+        validate_plan(four, max_steps=3)
+    assert validate_plan(four, max_steps=6)
+
+
+def test_over_long_plan_is_sent_back_for_merging_then_accepted():
+    memory = SessionMemory()
+    sid = memory.start_session("small task")
+    four = json.loads(json.dumps(PLAN))
+    four["substeps"] = [{**PLAN["substeps"][0], "step_id": i, "dependencies": []} for i in range(1, 5)]
+    client = FakeClient(json.dumps(TASK), json.dumps(four), json.dumps(PLAN))
+    result = run_analysis("small task", sid, memory, client)
+    assert result["status"] == "analyzed" and len(result["plan"]["substeps"]) == 2

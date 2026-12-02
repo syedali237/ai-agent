@@ -3,6 +3,7 @@ import subprocess
 
 from anthropic.types import ToolParam
 from config import resolve_path_in_workdir
+from tools.safe_env import safe_env
 
 
 def run_python_file(working_dir, file_path : str, args : list = [], timeout : float = 30):
@@ -19,7 +20,7 @@ def run_python_file(working_dir, file_path : str, args : list = [], timeout : fl
     try:
         final_args = ["python", file_path]
         final_args.extend(args)
-        output = subprocess.run(final_args, cwd=abs_working_dir, timeout=timeout, check=True, capture_output=True, text=True)
+        output = subprocess.run(final_args, cwd=abs_working_dir, env=safe_env(), timeout=timeout, check=True, capture_output=True, text=True)
         final_string = f"""
 STDOUT: {output.stdout}
 STDERR: {output.stderr}

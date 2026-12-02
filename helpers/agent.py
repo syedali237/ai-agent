@@ -67,15 +67,23 @@ def _run_session(sid: str, user_prompt: str, client, working_dir: str, registry:
 
     # Stages 3-4: harness generation + plan review, re-planning on rejection
     findings = None
+    last_reason = None
     for _ in range(MAX_PLAN_ATTEMPTS):
         if findings:
             try:
                 plan = analyze_task(task, memory, client, review_findings=findings)
             except (AnalysisError, ValueError) as e:
                 return _escalate(memory, sid, f"re-analysis failed: {e}")
-        generated = run_harness_generation(task, plan, memory, client, registry, review_findings=findings)
-        if generated["status"] != "generated":
-            return {"status": "needs_human_review", "session_id": sid, "reason": generated["reason"]}
+        generated = run_harness_generation(task, plan, memory, client, registry, review_findings=findings,
+                                           escalate=False)
+        if generated["status"] == "failed":
+            # A harness that cannot be built usually means the plan is inconsistent (e.g. a read-only step
+            # that needs to write), so re-plan with that as feedback instead of stopping at once.
+            last_reason = generated["reason"]
+            findings = [{"severity": "critical", "issue": last_reason, "recommendation":
+                         "Re-plan so each step's type fits what it must do (only code_addition, refactor and "
+                         "testing steps may write files) and use as few steps as the task needs."}]
+            continue
         gate = review_gate(task, plan, memory, client, {s: asdict(h) for s, h in generated["harnesses"].items()})
         if gate["status"] == "approved":
             break
@@ -84,7 +92,7 @@ def _run_session(sid: str, user_prompt: str, client, working_dir: str, registry:
         findings = gate["review"]["findings"]
         memory.transition(sid, SessionState.ANALYZED)
     else:
-        return _escalate(memory, sid, "plan was never approved")  # unreachable: the gate escalates first
+        return _escalate(memory, sid, last_reason or "plan was never approved")
 
     # Stages 5-6: execute and verify one step at a time
     steps: Dict[int, Dict[str, Any]] = {}
@@ -102,7 +110,7 @@ def _run_session(sid: str, user_prompt: str, client, working_dir: str, registry:
                 return _escalate(memory, sid, run["reason"], failed_step=step_id, steps=steps)
 
             if run["status"] == "completed":
-                verdict = verify_step(step_id, task, memory, client, working_dir)
+                verdict = verify_step(step_id, task, memory, client, working_dir, registry)
                 steps[step_id]["verification"] = verdict
                 action = verdict["next_action"]
                 if action == "proceed":

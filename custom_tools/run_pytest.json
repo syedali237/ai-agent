@@ -1,0 +1,17 @@
+{
+  "name": "run_pytest",
+  "description": "Run pytest on one test file or directory inside the workspace and return the exit code and output. Use it to prove tests pass. It takes only a path (no pytest options) and cannot run a single test by name.",
+  "enabled": true,
+  "access": "mutating",
+  "writes_files": false,
+  "rollback_strategy": "none",
+  "entrypoint": "custom_tools.pytest_runner:run_pytest",
+  "path_params": ["path"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {"type": "string", "description": "Test file or directory to run, relative to the workspace, e.g. tests/test_utils.py"}
+    },
+    "required": ["path"]
+  }
+}

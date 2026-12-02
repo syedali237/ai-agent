@@ -83,6 +83,39 @@ def test_bad_json_raises(tmp_path):
         load_registry(tmp_path)
 
 
+def test_code_runner_may_decline_file_writes_and_rollback(tmp_path):
+    write(tmp_path, with_(writes_files=False, rollback_strategy="none"))
+    spec = load_registry(tmp_path)["format_python_file"]
+    assert spec.mutating and not spec.writes_files and spec.rollback_strategy == "none"
+
+
+@pytest.mark.parametrize("bad", [
+    with_(rollback_strategy="none"),                                   # a file writer must stay undoable
+    with_(writes_files="yes"),
+    with_(access="read_only", writes_files=True, rollback_strategy=None, path_params=[]),
+    with_(writes_files=False, rollback_strategy="snapshot_paths_typo"),
+    with_(writes_files=False, path_params=[]),                         # still must be scopable
+])
+def test_writes_files_and_none_rollback_rules(tmp_path, bad):
+    write(tmp_path, bad)
+    with pytest.raises(ToolRegistryError):
+        load_registry(tmp_path)
+
+
+def test_shipped_run_pytest_tool_is_registered_with_the_right_safety_profile():
+    spec = load_registry()["run_pytest"]
+    assert (spec.mutating, spec.writes_files, spec.rollback_strategy, spec.needs_timeout) == (True, False, "none", True)
+    assert spec.path_params == ("path",) and not spec.builtin
+
+
+def test_run_pytest_can_be_granted_to_a_validation_step_without_a_write_scope():
+    step = {**STEP, "type": "validation"}
+    d = harness_granting("run_pytest")
+    d["guardrails"]["scope"].update(allowed_write=[], allowed_read=["tests/**"])
+    d["guardrails"].pop("content")
+    assert validate_harness(d, step, load_registry())
+
+
 def test_read_only_custom_tool_needs_no_rollback(tmp_path):
     write(tmp_path, with_(access="read_only", rollback_strategy=None, path_params=[]))
     assert not load_registry(tmp_path)["format_python_file"].mutating

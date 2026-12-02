@@ -10,6 +10,7 @@
 #   limits  - per-tool call counts and timeouts, total step duration
 #   content - what must not be modified / must be preserved (required when the step writes files)
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -168,6 +169,10 @@ def validate_harness(data: Dict[str, Any], step: Dict[str, Any], registry: Optio
     criteria = _str_list(data.get("success_criteria"), "success_criteria")
     if not criteria:
         raise AnalysisError(f"step {sid}: success_criteria must not be empty")
+    mentions_rollback = [c for c in criteria if re.search(r"roll[\s-]?back", c, re.IGNORECASE)]
+    if mentions_rollback:  # the verifier would demand evidence of a rollback that is not supposed to happen
+        raise AnalysisError(f"step {sid}: success_criteria must describe the step's result, not its rollback "
+                            f"(put that in rollback_plan): {mentions_rollback}")
 
     conf = data.get("confidence_score")
     if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0 <= conf <= 1:
@@ -229,6 +234,9 @@ Guardrails have at most 3 layers: scope, limits, content. The content layer is r
 granted tool writes files; list code/behaviour that must survive (it may be empty if nothing applies).
 forbidden_write lists specific files only (it may be empty): anything outside allowed_write is already
 forbidden, so never use "*" or "**" there.
+success_criteria must be achievable by THIS step alone with the tools you grant it, and describe this step's own
+result. A step with no file-writing tool only reads, checks or reports: it never has a criterion such as
+"file X contains Y". Never mention rollback in success_criteria.
 
 Return pure JSON:
 {{
@@ -267,17 +275,23 @@ def generate_harnesses(task: TaskObject, plan: Dict[str, Any], memory: SessionMe
 
 
 def run_harness_generation(task: TaskObject, plan: Dict[str, Any], memory: SessionMemory, client,
-                           registry: Optional[Dict[str, ToolSpec]] = None, review_findings=None) -> Dict[str, Any]:
-    """Generate all harnesses; escalate (never guess) if any is unusable or too uncertain."""
+                           registry: Optional[Dict[str, ToolSpec]] = None, review_findings=None,
+                           escalate: bool = True) -> Dict[str, Any]:
+    """Generate all harnesses. Never guesses: an unusable or low-confidence result either escalates to a
+    human (escalate=True, status "needs_human_review") or is handed back (escalate=False, status "failed")
+    so the caller can re-plan, since the cause is often an inconsistent plan."""
+    def give_up(reason: str, **extra) -> Dict[str, Any]:
+        if escalate:
+            memory.transition(task.session_id, SessionState.NEEDS_HUMAN_REVIEW)
+            return {"status": "needs_human_review", "reason": reason, **extra}
+        return {"status": "failed", "reason": reason, **extra}
+
     try:
         harnesses = generate_harnesses(task, plan, memory, client, registry, review_findings)
     except (AnalysisError, ValueError) as e:
-        memory.transition(task.session_id, SessionState.NEEDS_HUMAN_REVIEW)
-        return {"status": "needs_human_review", "reason": f"harness generation failed: {e}"}
+        return give_up(f"harness generation failed: {e}")
 
     weak = [h.step_id for h in harnesses.values() if h.confidence_score < CONFIDENCE_MIN]
     if weak:
-        memory.transition(task.session_id, SessionState.NEEDS_HUMAN_REVIEW)
-        return {"status": "needs_human_review", "harnesses": harnesses,
-                "reason": f"harness confidence below {CONFIDENCE_MIN} for steps {weak}"}
+        return give_up(f"harness confidence below {CONFIDENCE_MIN} for steps {weak}", harnesses=harnesses)
     return {"status": "generated", "harnesses": harnesses}

@@ -38,3 +38,15 @@ tools that are registered **and** enabled. Review manifests like code (they live
   `custom_undo` (also set `undo_entrypoint`, same `module:function` form).
 - Mutating custom tools are treated as file writers: a harness must give them an explicit
   `allowed_write` scope. Every custom tool needs a `timeout_seconds` in its harness limits.
+- A tool that only *runs code* and does not write the files named in `path_params` (a test runner) sets
+  `"writes_files": false` and may then use `"rollback_strategy": "none"`. Like `run_python_file`, its side
+  effects cannot be undone from a snapshot; verification catches stray file changes from the workspace diff.
+- If your function accepts a `timeout_seconds` argument, the executor passes it the harness limit. Enforce it
+  yourself (for subprocesses, `subprocess.run(..., timeout=...)`), because a timed-out Python thread cannot be killed.
+- Code the tool runs must not see the agent's secrets: use `tools.safe_env.safe_env()` for the child environment.
+
+## Shipped tools
+
+- `run_pytest` (`pytest_runner.py`): runs pytest on one test file or directory. Takes a path only, so there are no
+  pytest options to abuse; the path cannot start with `-`; the child gets a scrubbed environment. The verifier can
+  also run it on request to check a step's tests independently of the executor.

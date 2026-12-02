@@ -241,6 +241,31 @@ def test_custom_tool_dispatch_and_timeout(wd, tmp_path_factory, monkeypatch):
     time.sleep(0.5)  # let the lingering worker finish before the tmp dir is cleaned up
 
 
+def test_executor_hands_its_timeout_to_tools_that_accept_one(wd, tmp_path_factory, monkeypatch):
+    manifests = tmp_path_factory.mktemp("manifests")
+    (manifests / "t.json").write_text(json.dumps({
+        "name": "check_tool", "description": "x", "enabled": True, "access": "mutating", "writes_files": False,
+        "rollback_strategy": "none", "entrypoint": "custom_tools.t:run", "path_params": ["path"],
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}))
+    reg = load_registry(manifests)
+    seen = {}
+
+    def tool(working_dir, path, timeout_seconds=None):
+        seen["timeout"] = timeout_seconds
+        return "ran"
+
+    monkeypatch.setattr(execution, "resolve_entrypoint", lambda entry: tool)
+    h = harness(tools=("check_tool",), write=(), limits={"check_tool": {"max_per_step": 1, "timeout_seconds": 17}})
+    h["guardrails"]["scope"]["allowed_read"] = ["src/**"]
+    memory, task = setup([h])
+    log = execute_step(1, task, memory, FakeClient([call("check_tool", path="src/a.py")], [text("ok")]), wd, reg)
+    assert log["status"] == "completed" and seen["timeout"] == 17
+    # the model can never choose the timeout itself
+    memory, task = setup([h])
+    log = execute_step(1, task, memory, FakeClient([call("check_tool", path="src/a.py", timeout_seconds=9999)], [text("ok")]), wd, reg)
+    assert log["tool_calls"][0]["blocked"] == "arguments"
+
+
 def _journal_with_script_run(memory, sid, wd, changed):
     """A step that wrote src/a.py (journaled) and also ran a script (unjournaled)."""
     root = os.path.join(wd, "..")

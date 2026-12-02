@@ -16,6 +16,7 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 ENTRYPOINT_RE = re.compile(r"^custom_tools\.[a-z_][a-z0-9_.]*:[A-Za-z_]\w*$")
 ACCESS_LEVELS = {"read_only", "mutating"}
 ROLLBACK_STRATEGIES = {"snapshot_paths", "custom_undo"}
+NO_ROLLBACK = "none"  # like run_python_file: side effects cannot be undone from a snapshot
 
 
 class ToolRegistryError(Exception):
@@ -80,20 +81,30 @@ def _validate_manifest(path: Path, m: Dict[str, Any]) -> ToolSpec:
         if p not in schema["properties"]:
             fail(f"path_param '{p}' is not in input_schema.properties")
 
+    # A mutating tool is assumed to write the files named by its path_params (so it needs an allowed_write
+    # scope and a snapshot). A tool that only *runs code* (a test runner) says writes_files: false.
+    writes = m.get("writes_files", m["access"] == "mutating")
+    if not isinstance(writes, bool):
+        fail("writes_files must be true or false")
+    if writes and m["access"] != "mutating":
+        fail("a read_only tool cannot declare writes_files")
+
     strategy = m.get("rollback_strategy")
     undo = m.get("undo_entrypoint")
     if m["access"] == "mutating":
         # Mutating tools must be scopable and undoable (execution rules 3 and 4).
         if not params:
             fail("mutating tools must declare path_params so guardrails can scope them")
-        if strategy not in ROLLBACK_STRATEGIES:
-            fail(f"mutating tools need rollback_strategy in {sorted(ROLLBACK_STRATEGIES)}")
+        allowed = ROLLBACK_STRATEGIES if writes else ROLLBACK_STRATEGIES | {NO_ROLLBACK}
+        if strategy not in allowed:
+            fail(f"mutating tools need rollback_strategy in {sorted(allowed)}"
+                 + ("" if not writes else " ('none' is only for tools that do not write files)"))
         if strategy == "custom_undo" and not (isinstance(undo, str) and ENTRYPOINT_RE.match(undo)):
             fail("rollback_strategy 'custom_undo' needs a valid undo_entrypoint")
 
     return ToolSpec(
         name=name, description=m["description"].strip(), access=m["access"],
-        writes_files=m["access"] == "mutating",   # conservative: custom mutators need allowed_write
+        writes_files=writes,
         path_params=tuple(params), needs_timeout=True,  # custom code can hang
         builtin=False, input_schema=schema, entrypoint=entry,
         rollback_strategy=strategy, undo_entrypoint=undo,

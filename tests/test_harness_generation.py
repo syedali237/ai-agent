@@ -219,6 +219,15 @@ def test_review_findings_reach_harness_generation_prompt():
     assert "REJECTED by an independent reviewer" in seen[0] and "blocks the edit" in seen[0]
 
 
+@pytest.mark.parametrize("criterion", [
+    "Rollback action succeeds and removes the loop content.",
+    "The change can be rolled back cleanly and a roll-back test passes",
+])
+def test_success_criteria_must_not_demand_a_rollback(criterion):
+    with pytest.raises(AnalysisError, match="not its rollback"):
+        v(_mutate(["success_criteria"], ["foo() returns 1", criterion]))
+
+
 def test_step_duration_has_a_floor():
     d = good()
     d["guardrails"]["limits"]["max_duration_seconds"] = 5

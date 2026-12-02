@@ -8,6 +8,7 @@
 #   4. enforces timeouts
 # Verification and the session-level rollback decision are phase 6; this module only executes.
 import copy
+import inspect
 import os
 import tempfile
 import time
@@ -40,8 +41,8 @@ SYSTEM_PROMPT = (
     "Use only the tools you are given and stay inside the stated file scope. Paths are relative to the "
     "workspace. If a call is blocked, do not try to work around it: stop and explain what you needed. "
     "Know your tools' limits: run_python_file runs ONE .py file (file_path must end in .py; arguments go in "
-    "args), so it cannot run `python -m pytest`. If you cannot do something with your tools, such as running "
-    "the tests, do not keep trying: finish and say so in your summary."
+    "args), so it cannot run `python -m pytest`; if you have run_pytest, use that to run tests (path only). "
+    "If you cannot do something with your tools, do not keep trying: finish and say so in your summary."
 )
 
 
@@ -84,10 +85,16 @@ def _run_tool(spec: ToolSpec, working_dir: str, args: Dict[str, Any], timeout: f
         return run_python_file(working_dir, args["file_path"], args.get("args", []), timeout=timeout)
 
     func = resolve_entrypoint(spec.entrypoint)
+    call_args, wait = dict(args), timeout
+    if "timeout_seconds" in inspect.signature(func).parameters:
+        # The tool enforces its own limit and kills its own subprocess, so only a tool that ignores
+        # its timeout can look like a runaway. Give it a little time to report back.
+        call_args["timeout_seconds"] = timeout
+        wait = timeout + 5
     pool = ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(func, working_dir, **args)
+    future = pool.submit(func, working_dir, **call_args)
     try:
-        return str(future.result(timeout=timeout))
+        return str(future.result(timeout=wait))
     finally:
         pool.shutdown(wait=False)  # a timed-out thread cannot be killed; the caller flags it
 

@@ -10,10 +10,10 @@
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import config
-from helpers.json_utils import call_json
+from helpers.json_utils import call_validated
 from helpers.session_memory import SessionMemory, SessionState
 
 TASK_CATEGORIES = {"code_refactor", "feature_add", "bug_fix", "research", "other"}
@@ -89,6 +89,10 @@ def intake_task(user_prompt: str, session_id: str, memory: SessionMemory, client
 
 User request: {json.dumps(user_prompt)}
 
+Rules: keep every requirement exactly as the user stated it. Never change, soften, merge or drop one, and do
+not "fix" the request. If it is contradictory, impossible with file edits alone, or too vague to act on, set
+confidence_score below 0.5 and say why in assumptions.
+
 Return pure JSON with exactly these fields:
 {{
   "task_category": "code_refactor" | "feature_add" | "bug_fix" | "research" | "other",
@@ -100,16 +104,25 @@ Return pure JSON with exactly these fields:
   "assumptions": ["what we assume about the codebase"],
   "confidence_score": 0.0-1.0  // how well you understand the request
 }}"""
-    data = call_json(client, model=config.INTAKE_MODEL, max_tokens=1000, prompt=prompt)
-    task = TaskObject(session_id=session_id, user_prompt=user_prompt, **validate_task_fields(data))
+    fields = call_validated(client, model=config.INTAKE_MODEL, max_tokens=1000, prompt=prompt,
+                            validate=validate_task_fields, errors=AnalysisError)
+    task = TaskObject(session_id=session_id, user_prompt=user_prompt, **fields)
     memory.set(f"session:{session_id}:task", asdict(task))
     return task
 
 
-def validate_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
+def max_steps_for(complexity: int) -> int:
+    """Cap on substeps by task complexity, so small tasks are not split into ceremony."""
+    return 1 if complexity <= 2 else 3 if complexity == 3 else 6
+
+
+def validate_plan(plan: Dict[str, Any], max_steps: Optional[int] = None) -> Dict[str, Any]:
     substeps = plan.get("substeps")
     if not isinstance(substeps, list) or not substeps:
         raise AnalysisError("plan must contain a non-empty 'substeps' list")
+    if max_steps is not None and len(substeps) > max_steps:
+        raise AnalysisError(f"plan has {len(substeps)} substeps but this task allows at most {max_steps}: "
+                            "merge steps (one step may both write code and its test)")
 
     ids = []
     for step in substeps:
@@ -181,9 +194,13 @@ Return pure JSON:
   ]
 }}
 Number steps from 1. A step may depend only on lower-numbered steps.
-Do not pad the plan: a simple task (estimated_complexity 1-2) is usually one substep."""
-    data = call_json(client, model=config.ANALYSIS_MODEL, max_tokens=4000, prompt=prompt)
-    plan = validate_plan(data)
+Do not pad the plan, and never add a design, research or validation step to a small task: a step that
+changes nothing and decides nothing is waste. This task has estimated_complexity {task.estimated_complexity}, so use at most
+{max_steps_for(task.estimated_complexity)} substeps; one substep may both write code and its test.
+Only code_addition, refactor and testing steps may write files; research, design and validation steps are read-only."""
+    plan = call_validated(client, model=config.ANALYSIS_MODEL, max_tokens=4000, prompt=prompt,
+                          validate=lambda d: validate_plan(d, max_steps_for(task.estimated_complexity)),
+                          errors=AnalysisError)
 
     prior = memory.get(f"session:{task.session_id}:plan")
     memory.set(f"session:{task.session_id}:plan", {

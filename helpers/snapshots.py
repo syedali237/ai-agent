@@ -44,7 +44,8 @@ def _remove(path: str) -> None:
 def record_before_mutation(spec: ToolSpec, args: Dict[str, Any], working_dir: str, snapshot_root: str,
                            seq: int, step_id: int) -> Dict[str, Any]:
     """Snapshot whatever the call may overwrite and return the journal entry. Raises SnapshotError."""
-    strategy = spec.rollback_strategy or ("snapshot_paths" if spec.writes_files else None)
+    declared = spec.rollback_strategy
+    strategy = None if declared == "none" else (declared or ("snapshot_paths" if spec.writes_files else None))
     entry: Dict[str, Any] = {
         "seq": seq, "step_id": step_id, "tool": spec.name, "args": dict(args), "strategy": strategy,
         "undo_entrypoint": spec.undo_entrypoint, "snapshots": [], "recoverable": strategy is not None,

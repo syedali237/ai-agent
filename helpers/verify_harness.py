@@ -76,6 +76,9 @@ Review for:
 5. Steps that mutate things in the task's constraints or must_not_break list
 6. Hidden assumptions and impossible success criteria
 7. Confidence scores that look inflated
+8. Fidelity to the user's literal words in TASK.user_prompt. If the plan or task description changes, softens
+   or drops anything the user asked for, even to make the plan consistent or achievable, that is CRITICAL.
+   A request that cannot be satisfied as written must be rejected, not quietly rewritten.
 
 Return pure JSON:
 {{
