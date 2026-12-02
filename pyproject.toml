@@ -12,11 +12,14 @@ dependencies = [
 ]
 
 [project.scripts]
-coding-agent = "coding_agent:main"
+agent = "agent.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.4,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "agent"
 
 [dependency-groups]
 dev = [

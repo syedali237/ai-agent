@@ -27,9 +27,8 @@ build order:
 | 8. Vector retrieval / learning from past tasks | Not implemented |
 | 9. Confidence and retry tuning from historical data | Partial — thresholds are currently constants |
 
-The runnable entry point is currently `scripts/run_agent.py`. The packaged
-`coding-agent` console script and the old `main.py` CLI are not yet wired to the
-staged runtime.
+The runnable entry point is the packaged `agent` command (`src/agent/cli.py`). The old
+`main.py` CLI remains legacy code and is not wired to the staged runtime.
 
 Test status at the time of writing: **201 passed, 1 skipped** (the skipped test requires
 symlink support that was unavailable on the current Windows machine).
@@ -127,22 +126,22 @@ uv run python scripts/smoke_plan.py
 Run the full agent in a throwaway sandbox:
 
 ```bash
-uv run python scripts/run_agent.py
+uv run agent
 ```
 
 Run a specific task:
 
 ```bash
-uv run python scripts/run_agent.py "Add a function slugify(text) to src/utils.py and a test for it"
+uv run agent "Add a function slugify(text) to src/utils.py and a test for it"
 ```
 
 Run against an existing folder (asks for confirmation):
 
 ```bash
-uv run python scripts/run_agent.py "your task" --workdir /path/to/project
+uv run agent "your task" --workdir /path/to/project
 ```
 
-Useful `run_agent.py` options:
+Useful `agent` options:
 
 - `--keep` — keep the temporary sandbox for inspection
 - `--yes` — skip the confirmation prompt for `--workdir`
@@ -193,7 +192,8 @@ LLM provider routing, safe environments, and the pytest tool.
 | `helpers/tool_registry.py` | Built-in + custom tool registry and manifest validation |
 | `tools/` | Built-in file and Python execution tools |
 | `custom_tools/` | Human-authored tool manifests and implementations |
-| `scripts/` | Manual runners, planning smoke test, adversarial scenarios |
+| `src/agent/cli.py` | Packaged `agent` command-line entry point |
+| `scripts/` | Wrapper runner, planning smoke test, adversarial scenarios |
 | `tests/` | Test suite |
 | `main.py` | Legacy direct tool-calling CLI; not the staged runtime |
 
@@ -201,12 +201,10 @@ LLM provider routing, safe environments, and the pytest tool.
 
 The next major pieces are:
 
-1. **Wire the packaged CLI** to the staged runtime instead of the placeholder
-   `coding_agent` entry point.
-2. **Add temporal persistence** for every stage event, starting with a local SQLite
+1. **Add temporal persistence** for every stage event, starting with a local SQLite
    append-only event log; defer Redis/Postgres until multi-process persistence is needed.
-3. **Add vector retrieval** once there is a real corpus of persisted sessions.
-4. **Tune confidence thresholds and retry policy** using persisted outcome data.
+2. **Add vector retrieval** once there is a real corpus of persisted sessions.
+3. **Tune confidence thresholds and retry policy** using persisted outcome data.
 
 Known limitations:
 
