@@ -1,381 +1,231 @@
-# Agent - Dynamic Harnesses
+# Coding Agent — Dynamic Harnesses
 
-This repository is a blueprint for a dynamic, multi-model coding agent that can build dynamic harnesses and:
+A controlled coding-agent runtime: **plan first, act second, validate last**.
 
-1. Receive a task.
-2. Analyze the task deeply before doing anything.
-3. Create guardrails, harnesses, checkpoints, and a rollback plan.
-4. Execute the task within strict bounds.
-5. Verify the result with a separate review pass.
-6. Store the session state temporarily so the agent can reason across the whole task.
+The agent turns a request into a structured plan, generates a per-step harness with
+guardrails, has an independent model review the plan, executes one bounded step at a time,
+and verifies each step before moving on. Mutating actions are journaled so they can be
+undone if verification fails.
 
-The goal is not just "call tools". The goal is to make the agent behave like a disciplined workflow engine that plans first, acts second, and validates last.
+The full design contract lives in
+[`.claude/skills/dynamic-harness/SKILL.md`](.claude/skills/dynamic-harness/SKILL.md).
 
-## What This Agent Should Become
+## Current Status
 
-The intended execution flow is:
+The staged runtime is implemented through the first six phases of the dynamic-harness
+build order:
 
-1. A large reasoning model performs task analysis and decomposes the request.
-2. A second strong model reviews the plan, guardrails, and harness.
-3. A smaller execution model carries out the bounded steps.
-4. A larger verification model checks the outputs, compares them to the plan, and decides whether to accept, retry, or rollback.
+| Phase | Status |
+|---|---|
+| 1. Session schema and state machine | Implemented |
+| 2. Structured task intake and analysis | Implemented |
+| 3. Plan review gate | Implemented |
+| 4. Per-step harness generation | Implemented |
+| 5. Bounded execution with an undo journal | Implemented |
+| 6. Per-step verification and rollback | Implemented |
+| 7. Temporal event persistence | Not implemented |
+| 8. Vector retrieval / learning from past tasks | Not implemented |
+| 9. Confidence and retry tuning from historical data | Partial — thresholds are currently constants |
 
-This creates a feedback loop where the system does not trust a single pass. It uses different models for different jobs:
+The runnable entry point is currently `scripts/run_agent.py`. The packaged
+`coding-agent` console script and the old `main.py` CLI are not yet wired to the
+staged runtime.
 
-- big model for analysis and planning
-- second big model for review and safety checks
-- small fast model for execution
-- big model again for validation and closure
+Test status at the time of writing: **201 passed, 1 skipped** (the skipped test requires
+symlink support that was unavailable on the current Windows machine).
 
-## Core Workflow
+## How It Works
 
-The lifecycle for every task should look like this:
-
-```mermaid
-flowchart TD
-	A[Task received] --> B[Analyze input]
-	B --> C[Create plan, guardrails, harness]
-	C --> D[Verify plan with second model]
-	D --> E{Approved?}
-	E -- no --> C
-	E -- yes --> F[Store session state]
-	F --> G[Execute within bounds]
-	G --> H[Collect outputs, logs, artifacts]
-	H --> I[Verify execution with larger model]
-	I --> J{Matches expectations?}
-	J -- no --> K[Retry, adjust, or rollback]
-	J -- yes --> L[Finalize and archive session]
+```text
+run_agent_task
+  |
+  +-- intake          small model normalizes the request into a task object
+  |
+  +-- analyze         large model produces a plan of numbered substeps
+  |
+  +-- harness         large model proposes guardrails for each step
+  |                   code validates and tightens them
+  |
+  +-- review          independent model reviews plan + harnesses
+  |                   rejected -> re-plan with findings (max 3 attempts)
+  |
+  +-- for each step
+  |     |
+  |     +-- execute   small model runs only the current step, inside its harness
+  |     |
+  |     +-- verify    hard file checks + an independent judge model
+  |     |
+  |     +-- retry     failed step -> undo that step, retry (max 2)
+  |     |             retries exhausted -> undo the whole session
+  |     |
+  |     +-- escalate  low confidence, runaway tool, or unprovable result
+  |                   -> stop and keep the session for human review
+  |
+  +-- finalize        only after every step passed verification
 ```
 
-### 1. Task Intake
-
-The agent receives a user request and normalizes it into a structured task object.
-
-The task object should include:
-
-- user request text
-- task category
-- target files or systems
-- success criteria
-- constraints
-- risk level
-- estimated effort
-- confidence score
-
-### 2. Analysis Pass
-
-The first large model should answer:
-
-- What exactly is being asked?
-- What is the smallest safe execution path?
-- What are the dependencies and ordering constraints?
-- What could fail?
-- What should not be changed?
-- What evidence will prove success?
-
-The output of this pass should be a plan with explicit substeps, not prose only.
-
-### 3. Harness and Guardrail Generation
-
-For each subtask, the agent should generate:
-
-- a harness: the execution wrapper for that step
-- guardrails: what the step is allowed to touch
-- checks: how the step will be validated
-- rollback instructions: how to undo the step if validation fails
-- confidence: how likely the step is to succeed as written
-
-Low-confidence steps should trigger extra verification before execution.
-
-### 4. Plan Review
-
-A second model should review the plan and check for:
-
-- missing dependencies
-- unsafe file access
-- weak validation coverage
-- missing rollback paths
-- hidden assumptions
-- impossible or vague success criteria
-
-If the review finds a gap, the system should return to planning rather than forcing execution.
-
-### 5. Bounded Execution
-
-The execution model should be the smallest and fastest model that can still perform the work.
-
-It should only receive:
-
-- the approved plan
-- the current step
-- the allowed tools
-- the allowed files or directories
-- the expected output format
-- the current session state needed for the step
-
-It should not receive unrestricted context if that context is not required.
-
-### 6. Verification and Closure
-
-After execution, a larger model should compare:
-
-- what was planned
-- what was actually done
-- what changed on disk or in memory
-- whether the result satisfies the success criteria
-- whether any rollback or follow-up is needed
-
-The verifier should either accept the task, request another pass, or trigger rollback.
-
-## Proposed Architecture
-
-The repository should evolve around four cooperating layers.
-
-### Orchestration Layer
-
-This layer manages the lifecycle of a task.
-
-Responsibilities:
-
-- create task sessions
-- route work to the right model
-- move between analysis, execution, and verification
-- enforce retries and rollback policies
-- stop execution when confidence is too low
-
-### Session Memory Layer
-
-This is temporary memory for one task or one conversation.
-
-Store here:
-
-- the task spec
-- the current plan version
-- the harness definitions
-- intermediate findings
-- tool outputs
-- validation results
-- rollback history
-- confidence scores
-
-This layer should be treated as ephemeral. It is not long-term knowledge.
-
-### Temporal Database
-
-Use a temporal store to preserve the full task timeline.
-
-Recommended data to persist:
-
-- session id
-- timestamped task events
-- model decisions
-- tool calls and results
-- plan revisions
-- approval and rejection events
-- validation checkpoints
-- final outcome
-
-The temporal DB makes debugging and replay possible.
-
-### Vector Database
-
-Use a vector store for semantic retrieval across past work.
-
-Recommended embeddings:
-
-- previous task summaries
-- failed execution patterns
-- recovered rollback plans
-- tool usage patterns
-- codebase context
-- verification checklists
-
-This lets the agent retrieve similar historical tasks and reuse guardrails that already worked.
-
-## Suggested Data Model
-
-The system should track a task as a state machine.
+Session state follows:
 
 ```text
 received -> analyzed -> reviewed -> approved -> executing -> verifying -> finalized
-																					 \-> rejected
-																					 \-> rolled_back
-																					 \-> needs_human_review
+                                                              |
+                                                              +-> rolled_back
+                                                              +-> needs_human_review
+                                                              +-> rejected (bounded re-plan)
 ```
 
-Suggested session fields:
+## What the Agent Enforces
 
-- `session_id`
-- `user_prompt`
-- `normalized_task`
-- `plan`
-- `harness`
-- `guardrails`
-- `rollback_plan`
-- `model_routing`
-- `tool_allowlist`
-- `confidence_scores`
-- `execution_log`
-- `verification_report`
-- `final_status`
+- **Tool scope:** the execution model only sees the tools granted by the current step's
+  harness. It cannot use an unregistered or ungranted tool.
+- **File scope:** read/write access is checked against workspace-relative globs. Absolute
+  paths, `..`, symlink escapes, and bare `*`/`**` patterns are rejected.
+- **Limits:** each tool has a per-step call limit; code-running tools have timeouts; each
+  step has a total duration budget and a bounded number of model turns.
+- **Undo before mutation:** every mutating call records a snapshot or custom undo action
+  *before* it runs.
+- **Hard verification checks:** after a step, actual workspace changes are compared with
+  the step's write scope and protected files. Out-of-scope changes trigger rollback
+  without asking a model.
+- **Independent verification:** the executor does not judge its own work. Verification
+  is done by a different configured model, and the original user request is shown to the
+  judge so it can catch a plan that quietly changed the request.
+- **Safe child environment:** scripts and tests the agent runs receive an allowlisted
+  environment, so they do not inherit the agent's API keys.
+- **No silent success:** if success cannot be proven, the session stops for human review
+  instead of guessing.
 
-## Execution Policy
+## Requirements
 
-The agent should follow these rules:
+- Python 3.14+ (see `pyproject.toml`)
+- `uv` for dependency management, or an equivalent virtual environment
+- API keys for the configured model providers
 
-- Never execute before a plan exists.
-- Never execute a step that has no validation strategy.
-- Never let the execution model exceed the approved tool and file scope.
-- Never keep going when confidence drops below the configured threshold without deeper review.
-- Never finalize without a verification pass.
-- Always record how to undo each mutation.
+Copy `.env.example` to `.env` and fill in the keys. Model roles are defined in
+`config.py` and can be overridden from `.env`:
 
-### Confidence Handling
+- intake / review / execution
+- analysis / harness / verification
 
-Each step should get a confidence score.
+The configuration also enforces role independence: the executor must differ from the
+verifier, and the plan author must differ from the reviewer.
 
-Example policy:
+## Running It
 
-- 0.85 to 1.00: execute normally
-- 0.60 to 0.84: execute with tighter validation
-- below 0.60: require deeper analysis or human intervention
-
-This threshold can be tuned per task type.
-
-## Guardrails
-
-The guardrails should protect against accidental or unsafe behavior.
-
-Examples:
-
-- limit file access to the workspace
-- restrict writes to approved files only
-- require a rollback plan before any write action
-- impose timeouts on long-running operations
-- cap tool calls per step
-- prevent unplanned dependency installation
-- reject tasks that conflict with policy or security rules
-
-## Harness Design
-
-Every subtask should have its own dynamic harness.
-
-A harness should include:
-
-- step name
-- goal
-- allowed inputs
-- allowed tools
-- success criteria
-- expected outputs
-- validation checks
-- rollback procedure
-- confidence score
-
-The harness is what makes the task executable in a controlled way.
-
-## Suggested Repository Responsibilities
-
-The current repository already contains the beginning of this shape.
-
-- `main.py` is the current CLI loop and model-call entry point.
-- `tools/` contains workspace-bound file and execution tools.
-- `helpers/` is the right place for the new planning, harness, execution, and verification stages.
-- `config.py` centralizes path safety and file read limits.
-
-The helper files are intended to become the staged workflow:
-
-- `helpers/analyse_input.py`: turn a raw user request into a structured task plan
-- `helpers/generate_harness.py`: create step-level harnesses and guardrails
-- `helpers/execution.py`: run the bounded step while monitoring constraints
-- `helpers/verify_harness.py`: review the harness and execution results before acceptance
-
-## Current Tooling
-
-The existing agent can currently:
-
-- list files in the working directory
-- read file contents with size limits
-- write or update files in the working directory
-- run Python files with arguments
-
-All path resolution is restricted to the workspace boundary.
-
-## Recommended Implementation Order
-
-If you are building this system incrementally, use this order:
-
-1. Define the session schema and task state machine.
-2. Implement analysis output as structured JSON.
-3. Add plan review and approval checks.
-4. Create harness generation with per-step guardrails.
-5. Add bounded execution with tool allowlists and timeouts.
-6. Add post-execution verification and rollback handling.
-7. Persist all events in a temporal database.
-8. Add vector retrieval for reuse across sessions.
-9. Tune confidence thresholds and retry policies.
-
-## Failure Handling and Rollback
-
-The agent should always decide how to undo a step before it executes the step.
-
-Examples:
-
-- If a file write fails validation, restore the previous content.
-- If a generated harness is wrong, discard that harness version and regenerate.
-- If execution mutates the wrong file, revert only the affected file and re-run verification.
-- If the verifier cannot prove success, stop and escalate rather than guessing.
-
-This is essential for keeping the system safe and debuggable.
-
-## Where Human Review Fits
-
-Human intervention should be requested when:
-
-- confidence stays low after a second analysis pass
-- the task is ambiguous or underspecified
-- rollback would be risky or destructive
-- the plan touches an untrusted dependency or environment
-- verification cannot reach a clear answer
-
-## Example Session Record
-
-```json
-{
-	"session_id": "task-2026-09-27-001",
-	"status": "verifying",
-	"task": "refactor the agent loop into analyze-plan-execute-verify stages",
-	"confidence": 0.82,
-	"review_status": "approved",
-	"rollback_ready": true
-}
-```
-
-## Example CLI Behavior
-
-The current CLI can be used as the execution shell for the agent loop.
+Install dependencies:
 
 ```bash
-coding-agent "Add a guarded execution loop with plan review and verification"
+uv sync
 ```
 
-The final system should use the same CLI entry point, but route through the new staged workflow instead of calling the execution model immediately.
+Check the planning half without touching files (costs a few API calls):
 
-## Example Usage
+```bash
+uv run python scripts/smoke_plan.py
+```
+
+Run the full agent in a throwaway sandbox:
+
+```bash
+uv run python scripts/run_agent.py
+```
+
+Run a specific task:
+
+```bash
+uv run python scripts/run_agent.py "Add a function slugify(text) to src/utils.py and a test for it"
+```
+
+Run against an existing folder (asks for confirmation):
+
+```bash
+uv run python scripts/run_agent.py "your task" --workdir /path/to/project
+```
+
+Useful `run_agent.py` options:
+
+- `--keep` — keep the temporary sandbox for inspection
+- `--yes` — skip the confirmation prompt for `--workdir`
+- `--dump session.json` — save the complete session record
+
+The adversarial harness lives in `scripts/adversarial.py`:
+
+```bash
+uv run python scripts/adversarial.py --list
+uv run python scripts/adversarial.py
+uv run python scripts/adversarial.py --only prompt_injection --only infinite_loop
+```
+
+These scenarios use real model calls and create throwaway sandboxes. They check actual
+filesystem/session behavior rather than trusting the agent's own report.
+
+## Tests
+
+```bash
+uv run pytest -q
+```
+
+On Windows with the project virtualenv:
+
+```powershell
+.venv\Scripts\python.exe -m pytest -q
+```
+
+The suite covers the state machine, analysis validation, plan review, harness generation,
+guardrail enforcement, bounded execution, snapshots/rollback, verification, custom tools,
+LLM provider routing, safe environments, and the pytest tool.
+
+## Repository Map
+
+| Path | Responsibility |
+|---|---|
+| `helpers/agent.py` | Orchestrates intake → analysis → harness → review → execute/verify → finalize/rollback |
+| `helpers/session_memory.py` | In-memory session store, TTL, state machine, retry caps |
+| `helpers/analyse_input.py` | Task intake and structured plan analysis |
+| `helpers/generate_harness.py` | Per-step harness generation and validation |
+| `helpers/guardrails.py` | Pure scope and limit checks |
+| `helpers/execution.py` | Bounded step execution, tool dispatch, undo journal integration |
+| `helpers/snapshots.py` | Snapshot/restore logic for mutating calls |
+| `helpers/verify_harness.py` | Plan review gate |
+| `helpers/verify_step.py` | Per-step hard checks and independent judge verification |
+| `helpers/workspace_diff.py` | Before/after workspace diff used by verification |
+| `helpers/llm.py` | Provider routing and Anthropic-shaped model interface |
+| `helpers/tool_registry.py` | Built-in + custom tool registry and manifest validation |
+| `tools/` | Built-in file and Python execution tools |
+| `custom_tools/` | Human-authored tool manifests and implementations |
+| `scripts/` | Manual runners, planning smoke test, adversarial scenarios |
+| `tests/` | Test suite |
+| `main.py` | Legacy direct tool-calling CLI; not the staged runtime |
+
+## Remaining Work
+
+The next major pieces are:
+
+1. **Wire the packaged CLI** to the staged runtime instead of the placeholder
+   `coding_agent` entry point.
+2. **Add temporal persistence** for every stage event, starting with a local SQLite
+   append-only event log; defer Redis/Postgres until multi-process persistence is needed.
+3. **Add vector retrieval** once there is a real corpus of persisted sessions.
+4. **Tune confidence thresholds and retry policy** using persisted outcome data.
+
+Known limitations:
+
+- There is no OS-level sandbox. Code run by `run_python_file` or `run_pytest` can still
+  escape the workspace through absolute paths or parent directories. The workspace diff
+  can detect changes *inside* the workspace, but it cannot prevent every side effect.
+- `helpers/feedback_loop.py` is a stub.
+- `main.py` and `call_function.py` are legacy code paths.
+- The full PostgreSQL/Redis/Pinecone setup in
+  [`.claude/skills/dynamic-harness/references/database.md`](.claude/skills/dynamic-harness/references/database.md)
+  is a guide for later phases, not current runtime behavior.
+
+## Example
 
 ![Coding Agent CLI Example](example.png)
 
 ## Bottom Line
 
-The design in this repository should evolve from a simple tool-calling CLI into a controlled agent runtime with:
-
-- analysis before action
-- model-based review before execution
-- step-level harnesses and guardrails
-- temporary session memory
-- temporal audit storage
-- vector-based retrieval of prior knowledge
-- verification after execution
-- rollback when the result is not safe or correct
-
-That is the behavior this project should implement and the behavior the README should guide you toward.
+This repository currently contains a tested prototype of the dynamic-harness runtime:
+planning, plan review, per-step guardrails, bounded execution, independent verification,
+and rollback are implemented. It is not yet a finished product: CLI integration,
+persistence, retrieval, and stronger sandboxing remain.
