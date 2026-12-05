@@ -133,6 +133,19 @@ class ConversationLog(VerticalScroll):
             lines.extend(["", f"**Reason:** {_md_safe(reason)}"])
             history.append(f"  {reason}")
 
+        failed_step = result.get("failed_step")
+        if failed_step is not None:
+            lines.append("")
+            lines.append(f"**Failed at step:** {failed_step}")
+            history.append(f"  failed at step {failed_step}")
+        pending = result.get("pending_journal_entries")
+        if pending:
+            lines.append("")
+            lines.append(
+                f"**Pending journal entries:** {pending} — left in place for a human to inspect."
+            )
+            history.append(f"  pending journal entries: {pending}")
+
         steps = result.get("steps") or {}
         if steps:
             lines.append("")
@@ -150,7 +163,188 @@ class ConversationLog(VerticalScroll):
                     lines.append(f"  - {_md_safe(finding)}")
                     history.append(f"    {finding}")
 
+        rollback = result.get("rollback") or []
+        if rollback:
+            lines.extend(["", "#### Rollback"])
+            history.append("  rollback:")
+            for report in rollback:
+                outcome = "ok" if report.get("ok") else "FAILED"
+                strategy = report.get("strategy") or "no snapshot"
+                text = (
+                    f"seq {report.get('seq', '?')} · {report.get('tool', '?')}"
+                    f" · {strategy} · {outcome}"
+                )
+                detail = report.get("detail")
+                if detail:
+                    text += f" — {detail}"
+                lines.append(f"- {_md_safe(text)}")
+                history.append(f"    {text}")
+
         self._emit("\n".join(lines), history, "result")
+
+    def add_plan(self, record: Dict[str, Any]) -> None:
+        """Render the stored analysis plan (``session:{id}:plan``)."""
+        analysis = record.get("analysis") if isinstance(record.get("analysis"), dict) else record
+        version = record.get("version")
+        title = "### plan" + (f" · v{version}" if version else "")
+        lines = [title]
+        history = [f"── plan{f' v{version}' if version else ''} ──"]
+
+        summary = analysis.get("task_summary")
+        if summary:
+            lines.extend(["", f"**Summary:** {_md_safe(summary)}"])
+            history.append(f"  summary     {summary}")
+        for label, key in (
+            ("Risks", "risks_identified"),
+            ("Dependencies", "dependencies"),
+            ("Must not break", "must_not_break"),
+        ):
+            value = analysis.get(key)
+            if value:
+                lines.append(f"- **{label}:** {_md_safe(_fmt_list(value))}")
+                history.append(f"  {label.lower():<11}{_fmt_list(value)}")
+
+        substeps = analysis.get("substeps") or []
+        if substeps:
+            lines.append("\n#### steps")
+            for step in substeps:
+                step_id = step.get("step_id", "?")
+                goal = step.get("goal", "")
+                meta = " · ".join(
+                    str(part)
+                    for part in (
+                        step.get("type"),
+                        f"effort {step.get('estimated_effort')}"
+                        if step.get("estimated_effort") is not None else None,
+                        f"confidence {step.get('confidence_score')}"
+                        if step.get("confidence_score") is not None else None,
+                    )
+                    if part
+                )
+                lines.append(f"- **step {step_id}** · {_md_safe(goal)}")
+                if meta:
+                    lines.append(f"  - {_md_safe(meta)}")
+                if step.get("rollback_hint"):
+                    lines.append(f"  - rollback: {_md_safe(step['rollback_hint'])}")
+                history.append(f"step {step_id} · {goal}")
+
+        self._emit("\n".join(lines), history, "plan")
+
+    def add_review(self, review: Dict[str, Any]) -> None:
+        """Render the stored independent plan review (``session:{id}:review``)."""
+        approved = review.get("final_approved", review.get("approved"))
+        title = "### plan review · " + ("approved" if approved else "not approved")
+        lines = [title]
+        history = [f"── plan review · {'approved' if approved else 'not approved'} ──"]
+
+        def kv(label: str, value: Any) -> None:
+            lines.append(f"- **{label}:** {_md_safe(value)}")
+            history.append(f"  {label:<11}{value}")
+
+        kv("model says", review.get("approved"))
+        kv("final", review.get("final_approved"))
+        kv("plan confidence", review.get("plan_confidence"))
+        kv("adjustment", review.get("confidence_adjustment"))
+        findings = review.get("findings") or []
+        if findings:
+            lines.append("\n#### findings")
+            for finding in findings:
+                severity = finding.get("severity", "info") if isinstance(finding, dict) else "info"
+                issue = finding.get("issue", "") if isinstance(finding, dict) else str(finding)
+                recommendation = finding.get("recommendation", "") if isinstance(finding, dict) else ""
+                text = f"**{severity}** · {_md_safe(issue)}"
+                if recommendation:
+                    text += f" → {_md_safe(recommendation)}"
+                lines.append(f"- {text}")
+                history.append(f"  {severity}: {issue}")
+        else:
+            lines.extend(["", "_No findings._"])
+            history.append("  findings    (none)")
+
+        self._emit("\n".join(lines), history, "review")
+
+    def add_execution_log(self, logs: Dict[Any, Dict[str, Any]]) -> None:
+        """Render what the executor did for each step (``session:{id}:execution_log``)."""
+        if not logs:
+            self.add_system("No execution log yet.")
+            return
+        lines = [f"### execution log · {len(logs)} step(s)"]
+        history = [f"── execution log · {len(logs)} step(s) ──"]
+        for step_id, log in sorted(logs.items(), key=lambda item: _as_int(item[0])):
+            log = log or {}
+            lines.extend([
+                "",
+                f"#### step {step_id} · {log.get('status', '?')} · {log.get('duration_seconds', '?')}s",
+            ])
+            history.append(f"step {step_id} · {log.get('status', '?')}")
+            changed = log.get("changed_files") or {}
+            if isinstance(changed, dict):
+                changed_text = _fmt_mapping(changed)
+            else:
+                changed_text = _fmt_list(changed)
+            lines.append(
+                f"- mode {log.get('validation_mode', '?')} · "
+                f"violations {log.get('violations', '?')} · "
+                f"tokens {log.get('input_tokens', '?')}/{log.get('output_tokens', '?')}"
+            )
+            lines.append(f"- changed: {_md_safe(changed_text)}")
+            history.append(f"  changed     {changed_text}")
+            if log.get("reason"):
+                lines.append(f"- reason: {_md_safe(log['reason'])}")
+                history.append(f"  reason      {log['reason']}")
+            final_text = " ".join(str(log.get("final_text") or "").split())
+            if final_text:
+                if len(final_text) > 240:
+                    final_text = final_text[:239] + "…"
+                lines.append(f"- final: {_md_safe(final_text)}")
+                history.append(f"  final       {final_text}")
+            calls = log.get("tool_calls") or []
+            if calls:
+                lines.append("- calls:")
+                for call in calls:
+                    outcome = call.get("blocked") or call.get("result") or ""
+                    outcome = " ".join(str(outcome).split())
+                    if len(outcome) > 140:
+                        outcome = outcome[:139] + "…"
+                    label = f"{call.get('tool', '?')} {json.dumps(call.get('args', {}), default=str)}"
+                    if len(label) > 140:
+                        label = label[:139] + "…"
+                    lines.append(f"  - `{_md_safe(label)}` → {_md_safe(outcome)}")
+                    history.append(f"    {label} -> {outcome}")
+            else:
+                lines.append("- calls: (none)")
+        self._emit("\n".join(lines), history, "log")
+
+    def add_turns(self, turns: List[Any]) -> None:
+        """Render the chat's own per-turn records."""
+        if not turns:
+            self.add_system("No turns yet.")
+            return
+        lines = [f"### turns · {len(turns)}"]
+        history = [f"── turns · {len(turns)} ──"]
+        for turn in turns:
+            label = " ".join(str(turn.prompt).split())
+            if len(label) > 80:
+                label = label[:79] + "…"
+            lines.append(f"- **{turn.index}.** {_md_safe(label)}")
+            detail = f"  - {turn.status}"
+            if turn.session_id:
+                detail += f" · `{turn.session_id}`"
+            if turn.changed_files:
+                detail += f" · changed {', '.join(turn.changed_files)}"
+            lines.append(detail)
+            history.append(f"{turn.index}. {label} · {turn.status}")
+        self._emit("\n".join(lines), history, "turns")
+
+    def add_context(self, context: str, enabled: bool) -> None:
+        """Show what a follow-up prompt will carry from earlier turns."""
+        state = "on" if enabled else "off"
+        if not context:
+            self.add_system(f"Context injection is {state}; there are no prior turns yet.")
+            return
+        lines = [f"### context · {state}", "```text", context, "```"]
+        history = [f"── context · {state} ──", context]
+        self._emit("\n".join(lines), history, "context")
 
     def add_harnesses(
         self, harnesses: Dict[Any, Dict[str, Any]], only_step: Optional[int] = None
@@ -220,7 +414,10 @@ class ConversationLog(VerticalScroll):
 class CommandFooter(Static):
     """A one-line cheat sheet pinned to the bottom of the screen."""
 
-    COMMANDS = (":help", ":status", ":harness", ":clear", ":quit")
+    COMMANDS = (
+        ":help", ":status", ":harness", ":plan", ":review", ":log", ":turns",
+        ":context", ":dump", ":clear", ":quit",
+    )
     KEYS = "ctrl+q quit · ctrl+l clear · f1 help"
 
     def __init__(self, **kwargs: Any) -> None:
@@ -247,6 +444,7 @@ class StatusPanel(Vertical):
         self.workspace = ""
         self.state = "idle"
         self.session_id: Optional[str] = None
+        self.detail = ""
 
     def compose(self) -> ComposeResult:
         yield self.header_view
@@ -259,10 +457,13 @@ class StatusPanel(Vertical):
         self.workspace = workspace
         self.refresh_header()
 
-    def set_state(self, state: str, session_id: Optional[str] = None) -> None:
+    def set_state(self, state: str, session_id: Optional[str] = None,
+                  detail: Optional[str] = None) -> None:
         self.state = state
         if session_id:
             self.session_id = session_id
+        if detail is not None:
+            self.detail = detail
         self.refresh_header()
 
     def refresh_header(self) -> None:
@@ -284,12 +485,17 @@ class StatusPanel(Vertical):
         header.append(_short_id(self.session_id))
         header.append("\nworkspace ", style="dim")
         header.append(_short_path(self.workspace) if self.workspace else "—")
+        if self.detail:
+            header.append("\nreason    ", style="dim")
+            header.append(_short_path(self.detail, limit=46))
         self.header_view.update(header)
 
     def begin_turn(self, index: int, prompt: str) -> None:
         label = " ".join(prompt.split())
         if len(label) > 46:
             label = label[:45] + "…"
+        self.detail = ""
+        self.refresh_header()
         self.log_view.write(Text(f"── turn {index} · {label} ──", style="dim"))
         self.log_view.scroll_end(animate=False)
 
@@ -299,8 +505,10 @@ class StatusPanel(Vertical):
             self.session_id = event.session_id
         if event.stage == "human_review":
             self.state = "needs_human_review"
+            self.detail = event.detail or event.message
         elif event.stage == "session_rolled_back":
             self.state = "rolled_back"
+            self.detail = event.detail or event.message
         elif event.stage == "session_finalized":
             self.state = "finalized"
         elif event.stage != "log":
@@ -315,4 +523,5 @@ class StatusPanel(Vertical):
 
     def clear_history(self) -> None:
         self.history.clear()
+        self.detail = ""
         self.log_view.clear()

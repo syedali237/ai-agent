@@ -30,7 +30,7 @@ build order:
 The runnable entry point is the packaged `agent` command (`src/agent/cli.py`). The old
 `main.py` CLI remains legacy code and is not wired to the staged runtime.
 
-Test status at the time of writing: **232 passed, 1 skipped** (the skipped test requires
+Test status at the time of writing: **243 passed, 1 skipped** (the skipped test requires
 symlink support that was unavailable on the current Windows machine).
 
 ## How It Works
@@ -123,15 +123,10 @@ Check the planning half without touching files (costs a few API calls):
 uv run python scripts/smoke_plan.py
 ```
 
-Run the full agent in a throwaway sandbox:
+Run the agent in an interactive chat shell (a TTY opens the UI by default):
 
 ```bash
 uv run agent
-```
-
-Run a specific task:
-
-```bash
 uv run agent "Add a function slugify(text) to src/utils.py and a test for it"
 ```
 
@@ -141,33 +136,41 @@ Run against an existing folder (asks for confirmation):
 uv run agent "your task" --workdir /path/to/project
 ```
 
-Try the interactive chat shell without spending API calls:
+Force the original one-shot output, including in pipes and CI:
+
+```bash
+uv run agent --plain
+uv run agent --plain "your task"
+```
+
+Try the interactive shell without spending API calls:
 
 ```bash
 uv run agent --demo
+uv run agent --demo --plain   # scripted lines, no Textual
 ```
 
-Open the same shell for real tasks (one pipeline session per prompt, shared workspace):
-
-```bash
-uv run agent --ui
-uv run agent --ui "your task"
-```
+`--ui` forces the UI even when output is piped; `--plain` always wins.
 
 Useful `agent` options:
 
-- `--ui` — open the interactive Textual chat shell
+- `--ui` — force the interactive Textual chat shell
 - `--demo` — open the shell with scripted progress events; no API calls
-- `--plain` — force the original one-shot output
+- `--plain` — force the original one-shot output (also the automatic non-TTY fallback)
 - `--keep` — keep the temporary sandbox for inspection
 - `--yes` — skip the confirmation prompt for `--workdir`
 - `--dump session.json` — save the complete session record
 
 Inside the chat shell, `:harness` shows the current turn's per-step guardrails. Use
 `:harness 2` for one step, `:harness raw` for JSON, `:status` for the session,
-`:clear` to reset both panes, and `:quit` to exit. The footer always lists these
-commands plus the key bindings (`ctrl+q`, `ctrl+l`, `f1`), and the conversation pane
-renders prompts, results, and harnesses as Markdown (headings, lists, and code blocks).
+`:clear` to reset both panes, and `:quit` to exit. For the current turn, `:plan`,
+`:review`, `:log`, `:turns`, and `:dump [path]` show the stored plan, review,
+execution log, turn history, and full session record. The execution log includes the
+executor's final summary; relative `:dump` paths resolve inside the workspace, while
+absolute paths write elsewhere. `:context` previews the compact context attached to
+follow-up prompts, and `:context off` disables it. The footer lists the commands and key
+bindings (`ctrl+q`, `ctrl+l`, `f1`), and the conversation pane renders prompts, results,
+and inspection output as Markdown.
 
 The adversarial harness lives in `scripts/adversarial.py`:
 

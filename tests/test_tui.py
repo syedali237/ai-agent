@@ -1,5 +1,6 @@
 """Headless tests for the Textual shell, driven by the scripted demo events."""
 import asyncio
+import json
 import os
 import sys
 
@@ -7,13 +8,46 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent.tui.app import AgentApp  # noqa: E402
 from helpers.events import ProgressEvent  # noqa: E402
+from helpers.session_memory import SessionMemory  # noqa: E402
 from agent.tui.messages import ProgressMessage  # noqa: E402
 from agent.tui.widgets import CommandFooter  # noqa: E402
 from textual.widgets import Markdown  # noqa: E402
+from tests.fake_llm import (  # noqa: E402
+    APPROVE,
+    HARNESS,
+    INTAKE,
+    MET,
+    PLAN,
+    UNMET,
+    RoutingClient,
+    exec_turns,
+    seed_workspace,
+)
 
 
 def _run(scenario):
     asyncio.run(scenario())
+
+
+def _pipeline_app(tmp_path, **roles):
+    seed_workspace(tmp_path)
+    client = RoutingClient(**roles)
+    app = AgentApp(workspace=str(tmp_path), client=client, memory=SessionMemory(), demo=False)
+    return app, client
+
+
+async def _submit(pilot, app, prompt):
+    app.prompt_input.value = prompt
+    await pilot.press("enter")
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def _command(pilot, app, command):
+    app.prompt_input.value = command
+    await pilot.press("enter")
+    await pilot.pause()
 
 
 def test_demo_turn_updates_conversation_and_status(tmp_path):
@@ -274,5 +308,199 @@ def test_progress_message_reaches_the_status_panel(tmp_path):
             assert app.status_panel.session_id == "ses_x"
             assert app.session_id == "ses_x"
             assert app.status_panel.state == "working"
+
+    _run(scenario)
+
+
+def test_real_pipeline_completed_turn_renders(tmp_path):
+    async def scenario():
+        app, client = _pipeline_app(
+            tmp_path,
+            intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+            execution=exec_turns("new", 1), verify=[MET],
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "fix src/a.py")
+
+            assert app.last_result["status"] == "completed"
+            assert app.turns[-1].status == "completed"
+            assert app.turns[-1].changed_files == ["src/a.py"]
+            assert (tmp_path / "src" / "a.py").read_text() == "new"
+            assert "you › fix src/a.py" in app.conversation.history
+            assert any("Turn complete" in line for line in app.conversation.history)
+            assert app.status_panel.state == "completed"
+            assert "session_finalized" in app.status_panel.stages
+            assert client.seen.count("execution") == 2  # tool_use turn + final text turn
+
+    _run(scenario)
+
+
+def test_real_pipeline_retry_then_success_is_visible(tmp_path):
+    async def scenario():
+        app, _ = _pipeline_app(
+            tmp_path,
+            intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+            execution=exec_turns("bad", 1) + exec_turns("good", 2), verify=[UNMET, MET],
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "fix src/a.py")
+
+            assert app.last_result["status"] == "completed"
+            assert app.last_result["steps"][1]["attempts"] == 2
+            assert (tmp_path / "src" / "a.py").read_text() == "good"
+            output = "\n".join(app.conversation.history)
+            assert "attempts 2" in output
+            assert "step_retrying" in app.status_panel.stages
+
+    _run(scenario)
+
+
+def test_real_pipeline_rollback_reports_reach_the_conversation(tmp_path):
+    async def scenario():
+        app, _ = _pipeline_app(
+            tmp_path,
+            intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+            execution=exec_turns("v1", 1) + exec_turns("v2", 2) + exec_turns("v3", 3),
+            verify=[UNMET, UNMET, UNMET],
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "fix src/a.py")
+
+            assert app.last_result["status"] == "rolled_back"
+            assert (tmp_path / "src" / "a.py").read_text() == "old"
+            output = "\n".join(app.conversation.history)
+            assert "Turn rolled back" in output
+            assert "rollback" in output
+            assert "write_file" in output
+            assert app.status_panel.state == "rolled_back"
+            assert "criterion not met" in app.status_panel.detail
+
+    _run(scenario)
+
+
+def test_real_pipeline_human_review_reason_is_visible(tmp_path):
+    async def scenario():
+        app, _ = _pipeline_app(
+            tmp_path,
+            intake=[{**INTAKE, "confidence_score": 0.2}],
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "unclear request")
+
+            assert app.last_result["status"] == "needs_human_review"
+            output = "\n".join(app.conversation.history)
+            assert "Needs human review" in output
+            assert "below" in output
+            assert app.status_panel.state == "needs_human_review"
+            assert "confidence" in app.status_panel.detail
+
+    _run(scenario)
+
+
+def test_follow_up_turn_injects_prior_context(tmp_path):
+    async def scenario():
+        app, client = _pipeline_app(
+            tmp_path,
+            intake=[INTAKE, INTAKE], analysis=[PLAN, PLAN], harness=[HARNESS, HARNESS],
+            review=[APPROVE, APPROVE], verify=[MET, MET],
+            execution=exec_turns("first", 1) + exec_turns("second", 2),
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "first task")
+            await _submit(pilot, app, "second task")
+
+            assert [turn.status for turn in app.turns] == ["completed", "completed"]
+            assert (tmp_path / "src" / "a.py").read_text() == "second"
+            second_intake = [prompt for role, prompt in client.prompts if role == "intake"][1]
+            assert "Previous turns in this workspace:" in second_intake
+            assert "first task" in second_intake
+            assert "second task" in second_intake
+
+            await _command(pilot, app, ":turns")
+            output = "\n".join(app.conversation.history)
+            assert "turns · 2" in output
+            assert "1. first task · completed" in output
+            assert "2. second task · completed" in output
+
+            await _command(pilot, app, ":context")
+            output = "\n".join(app.conversation.history)
+            assert "context · on" in output
+            assert "Previous turns in this workspace:" in output
+
+    _run(scenario)
+
+
+def test_context_can_be_turned_off(tmp_path):
+    async def scenario():
+        app, client = _pipeline_app(
+            tmp_path,
+            intake=[INTAKE, INTAKE], analysis=[PLAN, PLAN], harness=[HARNESS, HARNESS],
+            review=[APPROVE, APPROVE], verify=[MET, MET],
+            execution=exec_turns("first", 1) + exec_turns("second", 2),
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "first task")
+            await _command(pilot, app, ":context off")
+            await _submit(pilot, app, "second task")
+
+            assert app.include_context is False
+            second_intake = [prompt for role, prompt in client.prompts if role == "intake"][1]
+            assert "Previous turns" not in second_intake
+            assert "second task" in second_intake
+
+    _run(scenario)
+
+
+def test_inspection_commands_show_plan_review_and_log(tmp_path):
+    async def scenario():
+        app, _ = _pipeline_app(
+            tmp_path,
+            intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+            execution=exec_turns("new", 1), verify=[MET],
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "fix src/a.py")
+
+            await _command(pilot, app, ":plan")
+            output = "\n".join(app.conversation.history)
+            assert "plan · v1" in output or "── plan v1 ──" in output
+            assert "edit src/a.py" in output
+
+            await _command(pilot, app, ":review")
+            output = "\n".join(app.conversation.history)
+            assert "plan review · approved" in output
+            assert "plan confidence" in output
+
+            await _command(pilot, app, ":log")
+            output = "\n".join(app.conversation.history)
+            assert "execution log · 1 step(s)" in output
+            assert "write_file" in output
+            assert "changed" in output
+            assert "final       wrote new" in output
+
+    _run(scenario)
+
+
+def test_dump_writes_the_session_record(tmp_path):
+    async def scenario():
+        app, _ = _pipeline_app(
+            tmp_path,
+            intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+            execution=exec_turns("new", 1), verify=[MET],
+        )
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(pilot, app, "fix src/a.py")
+            sid = app.session_id
+
+            await _command(pilot, app, ":dump session.json")
+            target = tmp_path / "session.json"
+            assert target.exists()
+            record = json.loads(target.read_text(encoding="utf-8"))
+            assert f"session:{sid}:harness" in record
+
+            await _command(pilot, app, ":dump")
+            sources = "\n".join(widget.source for widget in app.query(Markdown))
+            assert "```json" in sources
+            assert f"session:{sid}:harness" in sources
 
     _run(scenario)

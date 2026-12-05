@@ -4,8 +4,9 @@
     agent "your task" --keep           # your own task, keep the sandbox to inspect
     agent "task" --workdir PATH        # run on a real folder (asks to confirm)
     agent "task" --dump session.json   # save everything the agent recorded
-    agent --ui                         # interactive Textual chat, follow-up prompts
-    agent --demo                       # Textual chat with scripted progress, no API calls
+    agent                              # in a terminal: interactive chat, follow-up prompts
+    agent --plain "task"               # force the one-shot output (also used for pipes/CI)
+    agent --demo                       # scripted progress, no API calls
 
 The agent can only touch files inside the working folder, within each step's harness. Use
 the default sandbox first. Costs real API calls (about 3 planning calls + 2 per step + 1
@@ -124,6 +125,14 @@ def _run_demo_plain(args):
               f"next_action={verdict['next_action']} confidence={verdict['confidence']}")
 
 
+def _is_interactive() -> bool:
+    """True only when both ends are a real terminal (pipes and CI stay plain)."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, OSError):
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="agent",
@@ -144,8 +153,11 @@ def main(argv=None):
     if args.ui and args.plain:
         ap.error("--ui and --plain cannot be used together")
 
-    # Stay opt-in for now: existing scripts and non-TTY runs keep the plain behaviour.
-    use_ui = args.ui or args.demo
+    # TTY -> chat UI, pipes/CI -> the original plain one-shot output.
+    # --ui forces the UI, --plain always wins.
+    use_ui = _is_interactive()
+    if args.ui:
+        use_ui = True
     if args.plain:
         use_ui = False
     if args.demo and not use_ui:

@@ -1,7 +1,9 @@
 """The Textual application: a follow-up chat pane and a live pipeline status pane."""
+import json
 import logging
+import os
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -15,6 +17,7 @@ from helpers.session_memory import SessionMemory
 
 from .demo import demo_events, demo_harnesses, demo_result
 from .messages import AppLog, ProgressMessage, TurnCrashed, TurnFinished
+from .session import Turn, collect_changed_files, compose_prompt, render_context
 from .widgets import CommandFooter, ConversationLog, StatusPanel
 
 log = logging.getLogger(__name__)
@@ -52,8 +55,9 @@ class AgentApp(App[None]):
     ]
 
     HELP_TEXT = (
-        ":harness shows this turn's guardrails · :harness <step> filters · "
-        ":harness raw prints JSON · :status · :clear · :quit"
+        "Commands: :harness [<step>|raw] · :plan · :review · :log · :turns · "
+        ":context [on|off] · :dump [path] · :status · :clear · :quit · "
+        "keys: ctrl+q quit · ctrl+l clear · f1 help"
     )
 
     def __init__(
@@ -75,6 +79,8 @@ class AgentApp(App[None]):
 
         self.turn_running = False
         self.turn_count = 0
+        self.turns: List[Turn] = []
+        self.include_context = True
         self.session_id: Optional[str] = None
         self.last_result: Optional[Dict[str, Any]] = None
         self._log_handler: Optional[_AppLogHandler] = None
@@ -157,16 +163,97 @@ class AgentApp(App[None]):
             self.action_show_help()
         elif command == ":harness":
             self._show_harnesses(argument)
+        elif command == ":plan":
+            self._show_plan()
+        elif command == ":review":
+            self._show_review()
+        elif command == ":log":
+            self._show_log()
+        elif command == ":turns":
+            self.conversation.add_turns(self.turns)
+        elif command == ":context":
+            self._show_context(argument)
+        elif command == ":dump":
+            self._dump_session(argument)
         elif command == ":status":
             state = "running" if self.turn_running else self.status_panel.state
+            context = "on" if self.include_context else "off"
             self.conversation.add_system(
-                f"state {state} · session {self.session_id or '—'} · workspace {self.workspace}"
+                f"state {state} · turn {self.turn_count} · context {context} · "
+                f"session {self.session_id or '—'} · workspace {self.workspace}"
             )
         elif command == ":clear":
             self.action_clear_conversation()
         else:
             self.conversation.add_system(f"Unknown command {command}. Try :help.")
         self.prompt_input.focus()
+
+    def _session_value(self, suffix: str) -> Optional[Any]:
+        if not self.session_id:
+            return None
+        return self.memory.get(f"session:{self.session_id}:{suffix}")
+
+    def _show_plan(self) -> None:
+        if not self.session_id:
+            self.conversation.add_system("No session yet. Submit a task first.")
+            return
+        plan = self._session_value("plan")
+        if not plan:
+            self.conversation.add_system(f"No plan stored for {self.session_id}.")
+            return
+        self.conversation.add_plan(plan)
+
+    def _show_review(self) -> None:
+        if not self.session_id:
+            self.conversation.add_system("No session yet. Submit a task first.")
+            return
+        review = self._session_value("review")
+        if not review:
+            self.conversation.add_system(f"No plan review stored for {self.session_id}.")
+            return
+        self.conversation.add_review(review)
+
+    def _show_log(self) -> None:
+        if not self.session_id:
+            self.conversation.add_system("No session yet. Submit a task first.")
+            return
+        self.conversation.add_execution_log(self._session_value("execution_log") or {})
+
+    def _dump_session(self, argument: str) -> None:
+        if not self.session_id:
+            self.conversation.add_system("No session yet. Submit a task first.")
+            return
+        record = self.memory.get_session(self.session_id)
+        if not argument:
+            self.conversation.add_raw(record)
+            return
+        # Relative paths stay inside the workspace, next to the code the record describes.
+        # Use an absolute path to write somewhere else.
+        target = argument if os.path.isabs(argument) else os.path.join(self.workspace, argument)
+        try:
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(target, "w", encoding="utf-8") as handle:
+                json.dump(record, handle, indent=2, default=str)
+        except OSError as exc:
+            self.conversation.add_error(f"Could not write {target}: {exc}")
+            return
+        self.conversation.add_system(f"Session record written to {target}")
+
+    def _show_context(self, argument: str) -> None:
+        choice = argument.strip().lower()
+        if choice in ("on", "off"):
+            self.include_context = choice == "on"
+            self.conversation.add_system(
+                f"Follow-up context injection is now {'on' if self.include_context else 'off'}."
+            )
+            return
+        if choice:
+            self.conversation.add_system("Usage: :context [on|off]")
+            return
+        completed = [turn for turn in self.turns if turn.status != "running"]
+        self.conversation.add_context(render_context(completed), self.include_context)
 
     def _show_harnesses(self, argument: str) -> None:
         if not self.session_id:
@@ -214,19 +301,29 @@ class AgentApp(App[None]):
         self.turn_running = True
         self.turn_count += 1
         self.session_id = None
+
+        completed = [turn for turn in self.turns if turn.status != "running"]
+        effective_prompt = compose_prompt(prompt, completed, self.include_context)
+        self.turns.append(Turn(
+            index=self.turn_count,
+            prompt=prompt,
+            session_id=None,
+            status="running",
+        ))
+
         self.conversation.add_user(prompt)
         self.status_panel.begin_turn(self.turn_count, prompt)
         self.status_panel.set_state("working")
-        self._run_turn(prompt)
+        self._run_turn(prompt, effective_prompt)
 
     @work(thread=True, exclusive=True, group="turn", exit_on_error=False)
-    def _run_turn(self, prompt: str) -> None:
+    def _run_turn(self, prompt: str, effective_prompt: str) -> None:
         try:
             if self.demo:
                 result = self._run_demo()
             else:
                 result = run_agent_task(
-                    prompt,
+                    effective_prompt,
                     self.client,
                     self.workspace,
                     memory=self.memory,
@@ -263,15 +360,29 @@ class AgentApp(App[None]):
         self.turn_running = False
         self.last_result = message.result
         self.session_id = message.result.get("session_id") or self.session_id
-        self.status_panel.set_state(message.result.get("status", "idle"), self.session_id)
+        status = message.result.get("status", "idle")
+        reason = message.result.get("reason")
+        self.status_panel.set_state(status, self.session_id, detail=reason or "")
+        self._record_turn(message.result)
         self.conversation.add_result(message.result)
         self.prompt_input.focus()
 
     def on_turn_crashed(self, message: TurnCrashed) -> None:
         self.turn_running = False
-        self.status_panel.set_state("error")
+        self.status_panel.set_state("error", detail=message.error)
+        if self.turns and self.turns[-1].status == "running":
+            self.turns[-1].status = "error"
         self.conversation.add_error(message.error)
         self.prompt_input.focus()
+
+    def _record_turn(self, result: Dict[str, Any]) -> None:
+        if not self.turns:
+            return
+        turn = self.turns[-1]
+        turn.session_id = result.get("session_id") or self.session_id
+        turn.status = result.get("status", "unknown")
+        turn.changed_files = collect_changed_files(self.memory, turn.session_id)
+        turn.result = result
 
     def on_app_log(self, message: AppLog) -> None:
         status = "error" if message.level >= logging.ERROR else "warn"

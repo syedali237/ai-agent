@@ -71,6 +71,7 @@ def test_cli_runs_the_staged_pipeline(tmp_path, monkeypatch):
         calls.update(prompt=prompt, client=client, working_dir=working_dir, memory=memory)
         return {"session_id": "ses_test", "status": "finalized", "steps": {}}
 
+    monkeypatch.setattr(cli, "_is_interactive", lambda: False)
     monkeypatch.setattr(cli, "run_agent_task", fake_run_agent_task)
     monkeypatch.setattr(cli, "make_client", lambda: "fake-client")
     monkeypatch.setattr(cli, "missing_keys", lambda: [])
@@ -106,6 +107,7 @@ def test_ui_flag_launches_textual_with_the_real_client(tmp_path, monkeypatch):
         launched.update(workspace=workspace, client=client, memory=memory,
                         initial_prompt=initial_prompt, demo=demo)
 
+    monkeypatch.setattr(cli, "_is_interactive", lambda: False)
     monkeypatch.setattr(cli, "_launch_ui", fake_launch)
     monkeypatch.setattr(cli, "make_client", lambda: "fake-client")
     monkeypatch.setattr(cli, "check_role_independence", lambda: None)
@@ -131,6 +133,7 @@ def test_demo_ui_skips_client_and_key_checks(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("demo mode must not need API keys")
 
+    monkeypatch.setattr(cli, "_is_interactive", lambda: True)
     monkeypatch.setattr(cli, "_launch_ui", fake_launch)
     monkeypatch.setattr(cli, "make_client", fail)
     monkeypatch.setattr(cli, "check_role_independence", fail)
@@ -142,6 +145,82 @@ def test_demo_ui_skips_client_and_key_checks(tmp_path, monkeypatch):
     assert launched["client"] is None
     assert launched["initial_prompt"] is None
     assert launched["demo"] is True
+
+
+def test_tty_defaults_to_the_ui(tmp_path, monkeypatch):
+    import agent.cli as cli
+
+    launched = {}
+
+    def fake_launch(workspace, client, memory, initial_prompt, demo):
+        launched.update(workspace=workspace, client=client,
+                        initial_prompt=initial_prompt, demo=demo)
+
+    monkeypatch.setattr(cli, "_is_interactive", lambda: True)
+    monkeypatch.setattr(cli, "_launch_ui", fake_launch)
+    monkeypatch.setattr(cli, "make_client", lambda: "fake-client")
+    monkeypatch.setattr(cli, "check_role_independence", lambda: None)
+    monkeypatch.setattr(cli, "missing_keys", lambda: [])
+
+    cli.main(["add a feature", "--workdir", str(tmp_path), "--yes"])
+
+    assert launched["workspace"] == str(tmp_path)
+    assert launched["client"] == "fake-client"
+    assert launched["initial_prompt"] == "add a feature"
+    assert launched["demo"] is False
+
+
+def test_plain_wins_over_a_tty(tmp_path, monkeypatch):
+    import agent.cli as cli
+
+    calls = {}
+
+    class _State:
+        value = "finalized"
+
+    class _Memory:
+        def get_state(self, session_id):
+            return _State()
+
+        def get(self, key):
+            return {}
+
+        def get_session(self, session_id):
+            return {}
+
+    def fake_run_agent_task(prompt, client, working_dir, memory=None):
+        calls["prompt"] = prompt
+        return {"session_id": "ses_test", "status": "finalized", "steps": {}}
+
+    def fail_launch(*args, **kwargs):
+        raise AssertionError("--plain must not start the UI")
+
+    monkeypatch.setattr(cli, "_is_interactive", lambda: True)
+    monkeypatch.setattr(cli, "_launch_ui", fail_launch)
+    monkeypatch.setattr(cli, "run_agent_task", fake_run_agent_task)
+    monkeypatch.setattr(cli, "make_client", lambda: "fake-client")
+    monkeypatch.setattr(cli, "check_role_independence", lambda: None)
+    monkeypatch.setattr(cli, "missing_keys", lambda: [])
+    monkeypatch.setattr(cli, "SessionMemory", _Memory)
+
+    cli.main(["add a feature", "--plain", "--workdir", str(tmp_path), "--yes"])
+
+    assert calls["prompt"] == "add a feature"
+
+
+def test_non_tty_demo_falls_back_to_plain(capsys, monkeypatch):
+    import agent.cli as cli
+
+    def fail_launch(*args, **kwargs):
+        raise AssertionError("a non-TTY demo run must stay plain")
+
+    monkeypatch.setattr(cli, "_is_interactive", lambda: False)
+    monkeypatch.setattr(cli, "_launch_ui", fail_launch)
+
+    cli.main(["--demo", "add slugify"])
+
+    out = capsys.readouterr().out
+    assert "scripted progress, no API calls" in out
 
 
 def test_ui_and_plain_together_is_an_error():

@@ -1,8 +1,6 @@
 """End-to-end agent loop with a scripted model. Replies are routed by which stage is calling."""
-import json
 import os
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -11,63 +9,19 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from helpers.agent import run_agent_task  # noqa: E402
 from helpers.events import RecordingEmitter  # noqa: E402
 from helpers.session_memory import SessionMemory, SessionState  # noqa: E402
-from helpers.tool_registry import BUILTIN_TOOLS  # noqa: E402
-
-REG = dict(BUILTIN_TOOLS)
-
-INTAKE = {"task_category": "bug_fix", "target_files": ["src/a.py"], "success_criteria": ["a.py updated"],
-          "constraints": [], "risk_level": "low", "estimated_complexity": 1, "assumptions": [], "confidence_score": 0.9}
-PLAN = {"task_summary": "edit", "risks_identified": [], "dependencies": [], "must_not_break": [],
-        "substeps": [{"step_id": 1, "goal": "edit src/a.py", "type": "refactor", "dependencies": [],
-                      "estimated_effort": 1, "rollback_hint": "restore snapshot", "confidence_score": 0.9}]}
-HARNESS = {
-    "guardrails": {
-        "scope": {"allowed_tools": ["get_file_content", "write_file"], "allowed_read": ["src/**"],
-                  "allowed_write": ["src/*.py"], "forbidden_write": []},
-        "limits": {"tool_limits": {"get_file_content": {"max_per_step": 3}, "write_file": {"max_per_step": 2}},
-                   "max_duration_seconds": 30},
-        "content": {"must_not_modify": [], "must_preserve": ["public api"]},
-    },
-    "validation_checks": [{"name": "diff", "check": "a.py contains the change"}],
-    "rollback_plan": {"actions": ["restore a.py"], "test_rollback": "compare"},
-    "success_criteria": ["a.py updated"], "confidence_score": 0.95,
-}
-APPROVE = {"approved": True, "findings": [], "confidence_adjustment": 0.0}
-REJECT = {"approved": False, "findings": [{"severity": "warning", "issue": "too vague", "recommendation": "x"}],
-          "confidence_adjustment": 0.0}
-MATCHES = {"met": True, "evidence": "does what the user asked"}
-MET = {"criteria": [{"index": 0, "met": True, "evidence": "diff shows it"}], "confidence": 0.9, "findings": [],
-       "matches_request": MATCHES}
-UNMET = {"criteria": [{"index": 0, "met": False, "evidence": "not in diff"}], "confidence": 0.9,
-         "findings": [], "next_action_if_failed": "retry", "matches_request": MATCHES}
-
-
-def text(t):
-    return SimpleNamespace(type="text", text=t)
-
-
-def write(content, n=1):
-    return [SimpleNamespace(type="tool_use", id=f"t{n}", name="write_file",
-                            input={"file_path": "src/a.py", "content": content})]
-
-
-class RoutingClient:
-    ROLES = (("Parse this user request", "intake"), ("analyzing this task", "analysis"),
-             ("Generate a harness", "harness"), ("independent safety reviewer", "review"),
-             ("independent verifier", "verify"))
-
-    def __init__(self, **roles):
-        self.roles = {k: list(v) for k, v in roles.items()}
-        self.seen = []
-        self.messages = self
-
-    def create(self, **kw):
-        prompt = kw["messages"][0]["content"]
-        role = "execution" if "tools" in kw else next(r for needle, r in self.ROLES if needle in prompt)
-        self.seen.append(role)
-        reply = self.roles[role].pop(0)
-        blocks = reply if role == "execution" else [text(json.dumps(reply))]
-        return SimpleNamespace(content=blocks, usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+from tests.fake_llm import (  # noqa: E402
+    APPROVE,
+    HARNESS,
+    INTAKE,
+    MET,
+    PLAN,
+    REG,
+    REJECT,
+    UNMET,
+    RoutingClient,
+    exec_turns,
+    text,
+)
 
 
 @pytest.fixture
@@ -75,10 +29,6 @@ def wd(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("old")
     return str(tmp_path)
-
-
-def exec_turns(content, n=1):
-    return [write(content, n), [text(f"wrote {content}")]]
 
 
 def test_full_pipeline_completes_and_cleans_up(wd):
