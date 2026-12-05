@@ -141,11 +141,31 @@ Run against an existing folder (asks for confirmation):
 uv run agent "your task" --workdir /path/to/project
 ```
 
+Try the interactive chat shell without spending API calls:
+
+```bash
+uv run agent --demo
+```
+
+Open the same shell for real tasks (one pipeline session per prompt, shared workspace):
+
+```bash
+uv run agent --ui
+uv run agent --ui "your task"
+```
+
 Useful `agent` options:
 
+- `--ui` — open the interactive Textual chat shell
+- `--demo` — open the shell with scripted progress events; no API calls
+- `--plain` — force the original one-shot output
 - `--keep` — keep the temporary sandbox for inspection
 - `--yes` — skip the confirmation prompt for `--workdir`
 - `--dump session.json` — save the complete session record
+
+Inside the chat shell, `:harness` shows the current turn's per-step guardrails. Use
+`:harness 2` for one step, `:harness raw` for JSON, `:status` for the session,
+`:clear` to reset both panes, and `:quit` to exit.
 
 The adversarial harness lives in `scripts/adversarial.py`:
 

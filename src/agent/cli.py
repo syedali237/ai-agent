@@ -4,6 +4,8 @@
     agent "your task" --keep           # your own task, keep the sandbox to inspect
     agent "task" --workdir PATH        # run on a real folder (asks to confirm)
     agent "task" --dump session.json   # save everything the agent recorded
+    agent --ui                         # interactive Textual chat, follow-up prompts
+    agent --demo                       # Textual chat with scripted progress, no API calls
 
 The agent can only touch files inside the working folder, within each step's harness. Use
 the default sandbox first. Costs real API calls (about 3 planning calls + 2 per step + 1
@@ -59,42 +61,20 @@ def listing(path, show_content):
                     print("    | " + f.read().rstrip().replace("\n", "\n    | "))
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(
-        prog="agent",
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+def _launch_ui(workspace, client, memory, initial_prompt, demo):
+    """Lazy import so plain mode never pays for Textual."""
+    from agent.tui.runner import run_ui
+
+    return run_ui(
+        workspace,
+        client=client,
+        memory=memory,
+        demo=demo,
+        initial_prompt=initial_prompt,
     )
-    ap.add_argument("prompt", nargs="?", default=DEFAULT_PROMPT)
-    ap.add_argument("--workdir", help="existing folder to work in (default: a new seeded sandbox)")
-    ap.add_argument("--yes", action="store_true", help="skip the confirmation for --workdir")
-    ap.add_argument("--keep", action="store_true", help="keep the sandbox folder afterwards")
-    ap.add_argument("--dump", help="write the full session record to this JSON file")
-    args = ap.parse_args(argv)
-    logging.basicConfig(level=logging.WARNING, format="  [log] %(message)s")
 
-    print("Models:", {k: getattr(config, k) for k in ROLES})
-    check_role_independence()
-    if missing_keys():
-        sys.exit(f"Missing environment variables (set them in .env, see .env.example): {', '.join(missing_keys())}")
 
-    sandbox = None
-    if args.workdir:
-        workdir = os.path.abspath(args.workdir)
-        if not os.path.isdir(workdir):
-            sys.exit(f"{workdir} is not a folder")
-        if not args.yes and input(f"The agent may create/modify/delete files in:\n  {workdir}\nContinue? [y/N] ").strip().lower() != "y":
-            sys.exit("aborted")
-    else:
-        workdir = sandbox = tempfile.mkdtemp(prefix="agent-sandbox-")
-        seed(workdir)
-    print(f"Workspace: {workdir}\nTask: {args.prompt}\n")
-
-    memory = SessionMemory()
-    try:
-        result = run_agent_task(args.prompt, make_client(), workdir, memory=memory)
-    except LLMError as e:  # only raised before a session exists
-        sys.exit(f"API error: {e}")
+def _report_result(result, memory, workdir, sandbox, dump):
     sid = result["session_id"]
 
     print("=" * 8, "RESULT", "=" * 8)
@@ -119,10 +99,96 @@ def main(argv=None):
     print("\n" + "=" * 8, "WORKSPACE NOW", "=" * 8)
     listing(workdir, show_content=sandbox is not None)
 
-    if args.dump:
-        with open(args.dump, "w", encoding="utf-8") as f:
+    if dump:
+        with open(dump, "w", encoding="utf-8") as f:
             json.dump(memory.get_session(sid), f, indent=2, default=str)
-        print("\nfull session record written to", args.dump)
+        print("\nfull session record written to", dump)
+
+
+def _run_demo_plain(args):
+    """Non-TTY demo: show the same scripted status lines without starting Textual."""
+    from agent.tui.demo import demo_events, demo_result
+
+    prompt = args.prompt or DEFAULT_PROMPT
+    print(f"Workspace: {args.workdir or '(demo, nothing is written)'}\nTask: {prompt}\n")
+    print("Demo mode: scripted progress, no API calls.\n")
+    for event in demo_events():
+        print(f"  [{event.status:5}] {event.message}")
+
+    result = demo_result()
+    print("\n" + "=" * 8, "RESULT", "=" * 8)
+    print("status:", result["status"], "| session:", result["session_id"])
+    for step_id, info in sorted(result["steps"].items()):
+        verdict = info["verification"]
+        print(f"step {step_id}: attempts={info['attempts']} verified={verdict['verified']} "
+              f"next_action={verdict['next_action']} confidence={verdict['confidence']}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="agent",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("prompt", nargs="?", default=None,
+                    help="task to run (default: the built-in slugify example)")
+    ap.add_argument("--workdir", help="existing folder to work in (default: a new seeded sandbox)")
+    ap.add_argument("--yes", action="store_true", help="skip the confirmation for --workdir")
+    ap.add_argument("--keep", action="store_true", help="keep the sandbox folder afterwards")
+    ap.add_argument("--dump", help="write the full session record to this JSON file")
+    ap.add_argument("--ui", action="store_true", help="open the interactive Textual chat UI")
+    ap.add_argument("--plain", action="store_true", help="force the original one-shot plain output")
+    ap.add_argument("--demo", action="store_true",
+                    help="scripted progress for trying the UI; makes no API calls")
+    args = ap.parse_args(argv)
+    if args.ui and args.plain:
+        ap.error("--ui and --plain cannot be used together")
+
+    # Stay opt-in for now: existing scripts and non-TTY runs keep the plain behaviour.
+    use_ui = args.ui or args.demo
+    if args.plain:
+        use_ui = False
+    if args.demo and not use_ui:
+        _run_demo_plain(args)
+        return
+
+    if not use_ui:
+        logging.basicConfig(level=logging.WARNING, format="  [log] %(message)s")
+
+    prompt = args.prompt or DEFAULT_PROMPT
+    if not use_ui:
+        print("Models:", {k: getattr(config, k) for k in ROLES})
+    if not args.demo:
+        check_role_independence()
+        if missing_keys():
+            sys.exit(f"Missing environment variables (set them in .env, see .env.example): "
+                     f"{', '.join(missing_keys())}")
+
+    sandbox = None
+    if args.workdir:
+        workdir = os.path.abspath(args.workdir)
+        if not os.path.isdir(workdir):
+            sys.exit(f"{workdir} is not a folder")
+        if not args.yes and not args.demo and input(f"The agent may create/modify/delete files in:\n  {workdir}\nContinue? [y/N] ").strip().lower() != "y":
+            sys.exit("aborted")
+    else:
+        workdir = sandbox = tempfile.mkdtemp(prefix="agent-sandbox-")
+        seed(workdir)
+
+    if use_ui:
+        client = None if args.demo else make_client()
+        try:
+            _launch_ui(workdir, client, SessionMemory(), args.prompt, args.demo)
+        except LLMError as e:
+            sys.exit(f"API error: {e}")
+    else:
+        print(f"Workspace: {workdir}\nTask: {prompt}\n")
+        memory = SessionMemory()
+        try:
+            result = run_agent_task(prompt, make_client(), workdir, memory=memory)
+        except LLMError as e:  # only raised before a session exists
+            sys.exit(f"API error: {e}")
+        _report_result(result, memory, workdir, sandbox, args.dump)
 
     if sandbox and not args.keep:
         shutil.rmtree(sandbox, ignore_errors=True)

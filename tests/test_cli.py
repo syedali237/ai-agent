@@ -21,7 +21,7 @@ def test_module_help_exits_zero():
 
     assert result.returncode == 0, result.stderr
     assert "usage: agent" in result.stdout
-    for flag in ("--workdir", "--yes", "--keep", "--dump"):
+    for flag in ("--workdir", "--yes", "--keep", "--dump", "--ui", "--plain", "--demo"):
         assert flag in result.stdout
 
 
@@ -83,4 +83,72 @@ def test_cli_runs_the_staged_pipeline(tmp_path, monkeypatch):
     assert calls["client"] == "fake-client"
     assert calls["working_dir"] == str(tmp_path)
     assert isinstance(calls["memory"], _Memory)
+
+
+def test_demo_plain_needs_no_api_keys(capsys):
+    import agent.cli as cli
+
+    cli.main(["--demo", "--plain", "add slugify"])
+
+    out = capsys.readouterr().out
+    assert "scripted progress, no API calls" in out
+    assert "Building harnesses + guardrails..." in out
+    assert "Session finalized" in out
+    assert "status: completed" in out
+
+
+def test_ui_flag_launches_textual_with_the_real_client(tmp_path, monkeypatch):
+    import agent.cli as cli
+
+    launched = {}
+
+    def fake_launch(workspace, client, memory, initial_prompt, demo):
+        launched.update(workspace=workspace, client=client, memory=memory,
+                        initial_prompt=initial_prompt, demo=demo)
+
+    monkeypatch.setattr(cli, "_launch_ui", fake_launch)
+    monkeypatch.setattr(cli, "make_client", lambda: "fake-client")
+    monkeypatch.setattr(cli, "check_role_independence", lambda: None)
+    monkeypatch.setattr(cli, "missing_keys", lambda: [])
+
+    cli.main(["add a feature", "--ui", "--workdir", str(tmp_path), "--yes"])
+
+    assert launched["workspace"] == str(tmp_path)
+    assert launched["client"] == "fake-client"
+    assert launched["initial_prompt"] == "add a feature"
+    assert launched["demo"] is False
+
+
+def test_demo_ui_skips_client_and_key_checks(tmp_path, monkeypatch):
+    import agent.cli as cli
+
+    launched = {}
+
+    def fake_launch(workspace, client, memory, initial_prompt, demo):
+        launched.update(workspace=workspace, client=client,
+                        initial_prompt=initial_prompt, demo=demo)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("demo mode must not need API keys")
+
+    monkeypatch.setattr(cli, "_launch_ui", fake_launch)
+    monkeypatch.setattr(cli, "make_client", fail)
+    monkeypatch.setattr(cli, "check_role_independence", fail)
+    monkeypatch.setattr(cli, "missing_keys", fail)
+
+    cli.main(["--demo", "--workdir", str(tmp_path), "--yes"])
+
+    assert launched["workspace"] == str(tmp_path)
+    assert launched["client"] is None
+    assert launched["initial_prompt"] is None
+    assert launched["demo"] is True
+
+
+def test_ui_and_plain_together_is_an_error():
+    import agent.cli as cli
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--ui", "--plain"])
+
+    assert exc.value.code == 2
 

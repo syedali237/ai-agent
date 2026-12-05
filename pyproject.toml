@@ -9,6 +9,7 @@ dependencies = [
     "google-genai>=2.19.0",
     "httpx>=0.28.1",
     "python-dotenv>=1.2.3",
+    "textual>=8.2.8",
 ]
 
 [project.scripts]
