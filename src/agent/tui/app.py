@@ -15,7 +15,7 @@ from helpers.session_memory import SessionMemory
 
 from .demo import demo_events, demo_harnesses, demo_result
 from .messages import AppLog, ProgressMessage, TurnCrashed, TurnFinished
-from .widgets import ConversationLog, StatusPanel
+from .widgets import CommandFooter, ConversationLog, StatusPanel
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +48,13 @@ class AgentApp(App[None]):
     BINDINGS = [
         Binding("ctrl+q", "quit", "Quit"),
         Binding("ctrl+l", "clear_conversation", "Clear"),
+        Binding("f1", "show_help", "Help"),
     ]
+
+    HELP_TEXT = (
+        ":harness shows this turn's guardrails · :harness <step> filters · "
+        ":harness raw prints JSON · :status · :clear · :quit"
+    )
 
     def __init__(
         self,
@@ -77,6 +83,7 @@ class AgentApp(App[None]):
         self.conversation = ConversationLog(id="conversation")
         self.status_panel = StatusPanel(id="status")
         self.prompt_input = Input(placeholder="Describe a task, or :help", id="prompt")
+        self.command_footer = CommandFooter(id="footer")
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -84,6 +91,7 @@ class AgentApp(App[None]):
             yield self.conversation
             yield self.status_panel
         yield self.prompt_input
+        yield self.command_footer
 
     def on_mount(self) -> None:
         self.status_panel.set_workspace(self.workspace)
@@ -146,10 +154,7 @@ class AgentApp(App[None]):
             self.exit()
             return
         if command == ":help":
-            self.conversation.add_system(
-                ":harness shows this turn's guardrails · :harness <step> filters · "
-                ":harness raw prints JSON · :status · :clear · :quit"
-            )
+            self.action_show_help()
         elif command == ":harness":
             self._show_harnesses(argument)
         elif command == ":status":
@@ -194,6 +199,10 @@ class AgentApp(App[None]):
         self.conversation.clear_history()
         self.status_panel.clear_history()
         self.conversation.add_system("Cleared. Workspace and session history are unchanged.")
+
+    def action_show_help(self) -> None:
+        self.conversation.add_system(self.HELP_TEXT)
+        self.prompt_input.focus()
 
     # ----------------------------------------------------------------- turns
 

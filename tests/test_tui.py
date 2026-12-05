@@ -8,6 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agent.tui.app import AgentApp  # noqa: E402
 from helpers.events import ProgressEvent  # noqa: E402
 from agent.tui.messages import ProgressMessage  # noqa: E402
+from agent.tui.widgets import CommandFooter  # noqa: E402
+from textual.widgets import Markdown  # noqa: E402
 
 
 def _run(scenario):
@@ -185,6 +187,76 @@ def test_harness_raw_prints_json(tmp_path):
             output = "\n".join(app.conversation.history)
             assert '"step_id": 1' in output
             assert '"guardrails"' in output
+
+    _run(scenario)
+
+
+def test_footer_lists_commands_and_keys(tmp_path):
+    async def scenario():
+        app = AgentApp(workspace=str(tmp_path), demo=True, demo_delay=0)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            footer = app.query_one("#footer", CommandFooter)
+            for text in (":help", ":status", ":harness", ":clear", ":quit"):
+                assert text in footer.text_content
+            assert "ctrl+q" in footer.text_content
+            assert "f1 help" in footer.text_content
+
+    _run(scenario)
+
+
+def test_f1_opens_help(tmp_path):
+    async def scenario():
+        app = AgentApp(workspace=str(tmp_path), demo=True, demo_delay=0)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.press("f1")
+            await pilot.pause()
+            assert any(":harness" in line for line in app.conversation.history)
+            sources = "\n".join(widget.source for widget in app.query(Markdown))
+            assert "&lt;step&gt;" in sources
+
+    _run(scenario)
+
+
+def test_results_and_harnesses_render_as_markdown(tmp_path):
+    async def scenario():
+        app = AgentApp(workspace=str(tmp_path), demo=True, demo_delay=0)
+        async with app.run_test(size=(120, 50)) as pilot:
+            app.prompt_input.value = "add slugify"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            app.prompt_input.value = ":harness"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            sources = "\n".join(widget.source for widget in app.query(Markdown))
+            assert "### ✓ Turn complete" in sources
+            assert "#### step 1 · Add slugify() to src/utils.py" in sources
+            assert "**tools:**" in sources
+
+    _run(scenario)
+
+
+def test_harness_raw_renders_a_json_code_block(tmp_path):
+    async def scenario():
+        app = AgentApp(workspace=str(tmp_path), demo=True, demo_delay=0)
+        async with app.run_test(size=(120, 50)) as pilot:
+            app.prompt_input.value = "add slugify"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            app.prompt_input.value = ":harness raw"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            sources = "\n".join(widget.source for widget in app.query(Markdown))
+            assert "```json" in sources
+            assert '"step_id": 1' in sources
 
     _run(scenario)
 

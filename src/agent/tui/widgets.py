@@ -1,12 +1,11 @@
-"""Widgets for the two panes: conversation on the left, live status on the right."""
+"""Widgets for the two panes: a markdown transcript on the left, live status on the right."""
 import json
 from typing import Any, Dict, List, Optional
 
-from rich.pretty import Pretty
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Vertical
-from textual.widgets import RichLog, Static
+from textual.containers import Vertical, VerticalScroll
+from textual.widgets import Markdown, RichLog, Static
 
 from helpers.events import ProgressEvent
 
@@ -45,6 +44,13 @@ def _short_id(session_id: Optional[str]) -> str:
     return session_id if len(session_id) <= 18 else session_id[:17] + "…"
 
 
+def _as_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _fmt_list(value: Any) -> str:
     if not value:
         return "(none)"
@@ -67,102 +73,110 @@ def _fmt_limits(limits: Dict[str, Any]) -> str:
     return " · ".join(parts) or "(none)"
 
 
-class ConversationLog(RichLog):
-    """Transcript of user prompts and turn results."""
+def _fmt_mapping(value: Any) -> str:
+    if isinstance(value, dict):
+        return " · ".join(f"{key}: {item}" for key, item in value.items()) or "(none)"
+    return str(value) if value else "(none)"
+
+
+def _md_safe(text: Any) -> str:
+    """Escape angle brackets so Markdown does not treat text like ``<step>`` as HTML."""
+    return str(text).replace("<", "&lt;").replace(">", "&gt;")
+
+
+class ConversationLog(VerticalScroll):
+    """Markdown-rendered transcript of prompts, results, and inspection output.
+
+    Each logical message is mounted as its own ``Markdown`` widget, so headings, lists, and
+    fenced code blocks render properly instead of as plain text. ``history`` keeps the plain
+    transcript used by tests and by debugging helpers.
+    """
 
     def __init__(self, **kwargs: Any) -> None:
-        super().__init__(wrap=True, markup=False, min_width=1, **kwargs)
+        super().__init__(**kwargs)
         self.history: List[str] = []
 
+    def _emit(self, markdown: str, history: List[str], css_class: str = "") -> None:
+        self.history.extend(history)
+        classes = f"message {css_class}".strip()
+        self.mount(Markdown(markdown, classes=classes))
+        self.call_after_refresh(self.scroll_end, animate=False)
+
     def add_user(self, prompt: str) -> None:
-        self.history.append(f"you › {prompt}")
-        line = Text()
-        line.append("you › ", style="bold cyan")
-        line.append(prompt)
-        self.write(line)
+        self._emit(f"**you ›** {_md_safe(prompt)}", [f"you › {prompt}"], "user")
 
     def add_system(self, message: str) -> None:
-        self.history.append(f"· {message}")
-        self.write(Text(f"· {message}", style="dim"))
+        self._emit(f"*{_md_safe(message)}*", [f"· {message}"], "system")
 
     def add_error(self, message: str) -> None:
-        self.history.append(f"✗ {message}")
-        self.write(Text(f"✗ {message}", style="bold red"))
+        self._emit(f"**✗ {_md_safe(message)}**", [f"✗ {message}"], "error")
 
     def add_result(self, result: Dict[str, Any]) -> None:
         status = result.get("status", "unknown")
         reason = result.get("reason")
         session_id = result.get("session_id")
 
-        line = Text()
         if status == "completed":
-            line.append("✓ Turn complete", style="bold green")
+            title = "✓ Turn complete"
         elif status == "rolled_back":
-            line.append("⚠ Turn rolled back", style="bold yellow")
+            title = "⚠ Turn rolled back"
         elif status == "needs_human_review":
-            line.append("! Needs human review", style="bold yellow")
+            title = "! Needs human review"
         else:
-            line.append(f"• Turn finished: {status}", style="bold")
+            title = f"• Turn finished: {status}"
+
+        history = [title + (f"   {session_id}" if session_id else "")]
+        lines = [f"### {title}"]
         if session_id:
-            line.append(f"   {session_id}", style="dim")
-        self.write(line)
-        self.history.append(line.plain)
-
+            lines.extend(["", f"`{session_id}`"])
         if reason:
-            self.write(Text(f"  {reason}", style="yellow"))
-            self.history.append(f"  {reason}")
+            lines.extend(["", f"**Reason:** {_md_safe(reason)}"])
+            history.append(f"  {reason}")
 
-        for step_id, info in sorted((result.get("steps") or {}).items(), key=lambda item: int(item[0])):
-            verdict = info.get("verification") or {}
-            line = Text("  ")
-            line.append(f"step {step_id}", style="bold")
-            line.append(
-                f" · attempts {info.get('attempts', '?')}"
-                f" · verified {verdict.get('verified')}"
-                f" · {verdict.get('next_action', '—')}"
-                f" · confidence {verdict.get('confidence', '—')}",
-                style="dim",
-            )
-            self.write(line)
-            self.history.append(line.plain)
-            for finding in verdict.get("findings") or []:
-                self.write(Text(f"    {finding}", style="yellow"))
-                self.history.append(f"    {finding}")
+        steps = result.get("steps") or {}
+        if steps:
+            lines.append("")
+            for step_id, info in sorted(steps.items(), key=lambda item: _as_int(item[0])):
+                verdict = info.get("verification") or {}
+                text = (
+                    f"step {step_id} · attempts {info.get('attempts', '?')}"
+                    f" · verified {verdict.get('verified')}"
+                    f" · {verdict.get('next_action', '—')}"
+                    f" · confidence {verdict.get('confidence', '—')}"
+                )
+                lines.append(f"- {text}")
+                history.append(f"  {text}")
+                for finding in verdict.get("findings") or []:
+                    lines.append(f"  - {_md_safe(finding)}")
+                    history.append(f"    {finding}")
 
-    def add_harnesses(self, harnesses: Dict[Any, Dict[str, Any]], only_step: Optional[int] = None) -> int:
+        self._emit("\n".join(lines), history, "result")
+
+    def add_harnesses(
+        self, harnesses: Dict[Any, Dict[str, Any]], only_step: Optional[int] = None
+    ) -> int:
         """Print a readable harness summary and return how many steps were shown."""
         entries = []
         for key, harness in (harnesses or {}).items():
-            try:
-                step_id = int(key)
-            except (TypeError, ValueError):
-                step_id = harness.get("step_id", key)
+            step_id = _as_int(harness.get("step_id", key))
             if only_step is not None and step_id != only_step:
                 continue
             entries.append((step_id, harness))
-        entries.sort(key=lambda item: int(item[0]))
+        entries.sort(key=lambda item: item[0])
         if not entries:
             return 0
 
-        def emit(line: Text) -> None:
-            self.write(line)
-            self.history.append(line.plain)
+        history = [f"── harness · {len(entries)} step(s) ──"]
+        lines = [f"### harness · {len(entries)} step(s)"]
 
-        def kv(label: str, value: Any, style: str = "") -> None:
-            line = Text("  ")
-            line.append(f"{label:<11}", style="dim")
-            line.append(str(value), style=style)
-            emit(line)
-
-        header = Text()
-        header.append(f"── harness · {len(entries)} step(s) ──", style="bold")
-        emit(header)
+        def kv(label: str, value: Any) -> None:
+            lines.append(f"- **{label}:** {_md_safe(value)}")
+            history.append(f"  {label:<11}{value}")
 
         for step_id, harness in entries:
-            line = Text()
-            line.append(f"step {step_id}", style="bold cyan")
-            line.append(f" · {harness.get('goal', '')}")
-            emit(line)
+            goal = harness.get("goal", "")
+            lines.extend(["", f"#### step {step_id} · {_md_safe(goal)}"])
+            history.append(f"step {step_id} · {goal}")
 
             guardrails = harness.get("guardrails") or {}
             scope = guardrails.get("scope") or {}
@@ -170,15 +184,15 @@ class ConversationLog(RichLog):
             content = guardrails.get("content") or {}
 
             kv("model", harness.get("execution_model", "—"))
-            kv("confidence", harness.get("confidence_score", "—"), "green")
+            kv("confidence", harness.get("confidence_score", "—"))
             kv("tools", _fmt_list(scope.get("allowed_tools")))
             kv("read", _fmt_list(scope.get("allowed_read")))
             kv("write", _fmt_list(scope.get("allowed_write")))
             if scope.get("forbidden_write"):
-                kv("no-write", _fmt_list(scope.get("forbidden_write")), "yellow")
+                kv("no-write", _fmt_list(scope.get("forbidden_write")))
             kv("limits", _fmt_limits(limits))
             if content.get("must_not_modify"):
-                kv("no-modify", _fmt_list(content.get("must_not_modify")), "yellow")
+                kv("no-modify", _fmt_list(content.get("must_not_modify")))
             kv("preserve", _fmt_list(content.get("must_preserve")))
 
             checks = harness.get("validation_checks") or []
@@ -188,25 +202,38 @@ class ConversationLog(RichLog):
                 for item in checks
             ]
             kv("checks", "; ".join(formatted_checks) or "(none)")
-
-            rollback = harness.get("rollback_plan") or {}
-            if isinstance(rollback, dict):
-                rollback_text = " · ".join(f"{key}: {value}" for key, value in rollback.items())
-            else:
-                rollback_text = str(rollback)
-            kv("rollback", rollback_text or "(none)")
+            kv("rollback", _fmt_mapping(harness.get("rollback_plan")))
             kv("success", _fmt_list(harness.get("success_criteria")))
-            emit(Text(""))
 
+        self._emit("\n".join(lines), history, "harness")
         return len(entries)
 
     def add_raw(self, payload: Any) -> None:
-        self.write(Pretty(payload, expand_all=True))
-        self.history.append(json.dumps(payload, indent=2, default=str))
+        text = json.dumps(payload, indent=2, default=str)
+        self._emit(f"```json\n{text}\n```", [text], "raw")
 
     def clear_history(self) -> None:
         self.history.clear()
-        self.clear()
+        self.remove_children()
+
+
+class CommandFooter(Static):
+    """A one-line cheat sheet pinned to the bottom of the screen."""
+
+    COMMANDS = (":help", ":status", ":harness", ":clear", ":quit")
+    KEYS = "ctrl+q quit · ctrl+l clear · f1 help"
+
+    def __init__(self, **kwargs: Any) -> None:
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append(" commands ", style="bold")
+        for index, command in enumerate(self.COMMANDS):
+            if index:
+                line.append(" · ", style="dim")
+            line.append(command, style="cyan")
+        line.append("   keys ", style="bold")
+        line.append(self.KEYS, style="dim")
+        super().__init__(line, **kwargs)
+        self.text_content = line.plain
 
 
 class StatusPanel(Vertical):

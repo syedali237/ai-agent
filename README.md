@@ -30,7 +30,7 @@ build order:
 The runnable entry point is the packaged `agent` command (`src/agent/cli.py`). The old
 `main.py` CLI remains legacy code and is not wired to the staged runtime.
 
-Test status at the time of writing: **201 passed, 1 skipped** (the skipped test requires
+Test status at the time of writing: **232 passed, 1 skipped** (the skipped test requires
 symlink support that was unavailable on the current Windows machine).
 
 ## How It Works
@@ -165,7 +165,9 @@ Useful `agent` options:
 
 Inside the chat shell, `:harness` shows the current turn's per-step guardrails. Use
 `:harness 2` for one step, `:harness raw` for JSON, `:status` for the session,
-`:clear` to reset both panes, and `:quit` to exit.
+`:clear` to reset both panes, and `:quit` to exit. The footer always lists these
+commands plus the key bindings (`ctrl+q`, `ctrl+l`, `f1`), and the conversation pane
+renders prompts, results, and harnesses as Markdown (headings, lists, and code blocks).
 
 The adversarial harness lives in `scripts/adversarial.py`:
 

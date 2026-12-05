@@ -10,6 +10,21 @@ Screen {
     width: 1fr;
     border: round $primary;
     padding: 0 1;
+    scrollbar-size-vertical: 1;
+}
+
+#conversation Markdown {
+    padding: 0;
+    margin: 0 0 1 0;
+    background: transparent;
+}
+
+#conversation Markdown.system {
+    color: $text-muted;
+}
+
+#conversation Markdown.error {
+    color: $error;
 }
 
 #status {
@@ -28,8 +43,14 @@ Screen {
 }
 
 #prompt {
-    dock: bottom;
     height: 3;
+}
+
+#footer {
+    height: 1;
+    background: $panel;
+    color: $text-muted;
+    padding: 0 1;
 }
 
 Screen.narrow #body {
