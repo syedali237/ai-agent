@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from helpers.agent import run_agent_task  # noqa: E402
+from helpers.events import RecordingEmitter  # noqa: E402
 from helpers.session_memory import SessionMemory, SessionState  # noqa: E402
 from helpers.tool_registry import BUILTIN_TOOLS  # noqa: E402
 
@@ -186,3 +187,88 @@ def test_harness_that_never_builds_ends_in_human_review_without_executing(wd):
     assert "execution" not in client.seen and "review" not in client.seen
     assert memory.get_state(result["session_id"]) is SessionState.NEEDS_HUMAN_REVIEW
     assert open(os.path.join(wd, "src", "a.py")).read() == "old"
+
+
+def test_progress_events_for_successful_run(wd):
+    emitter = RecordingEmitter()
+    client = RoutingClient(intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+                           execution=exec_turns("new"), verify=[MET])
+
+    result = run_agent_task("fix a.py", client, wd, REG, emitter=emitter)
+
+    assert result["status"] == "completed"
+    assert emitter.stages == [
+        "session_started",
+        "intake_started", "intake_complete",
+        "analysis_started", "analysis_complete",
+        "harness_started", "harness_complete",
+        "review_started", "plan_approved",
+        "step_started", "step_executed", "verify_started", "step_verified",
+        "session_finalizing", "session_finalized",
+    ]
+
+
+def test_progress_events_for_retry_then_success(wd):
+    emitter = RecordingEmitter()
+    client = RoutingClient(intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+                           execution=exec_turns("bad", 1) + exec_turns("good", 2), verify=[UNMET, MET])
+
+    result = run_agent_task("fix a.py", client, wd, REG, emitter=emitter)
+
+    assert result["status"] == "completed"
+    assert emitter.stages == [
+        "session_started",
+        "intake_started", "intake_complete",
+        "analysis_started", "analysis_complete",
+        "harness_started", "harness_complete",
+        "review_started", "plan_approved",
+        "step_started", "step_executed", "verify_started", "step_verification_failed",
+        "step_retrying", "step_rollback",
+        "step_started", "step_executed", "verify_started", "step_verified",
+        "session_finalizing", "session_finalized",
+    ]
+    retrying = next(e for e in emitter.events if e.stage == "step_retrying")
+    assert retrying.attempt == 2 and "2/3" in retrying.message
+
+
+def test_progress_events_for_rollback(wd):
+    emitter = RecordingEmitter()
+    turns = exec_turns("v1", 1) + exec_turns("v2", 2) + exec_turns("v3", 3)
+    client = RoutingClient(intake=[INTAKE], analysis=[PLAN], harness=[HARNESS], review=[APPROVE],
+                           execution=turns, verify=[UNMET, UNMET, UNMET])
+
+    result = run_agent_task("fix a.py", client, wd, REG, emitter=emitter)
+
+    assert result["status"] == "rolled_back"
+    assert emitter.stages[-2:] == ["session_rollback", "session_rolled_back"]
+    assert "session_finalizing" not in emitter.stages
+    assert emitter.stages.count("step_started") == 3
+    assert emitter.stages.count("step_retrying") == 2
+
+
+def test_progress_events_for_low_confidence_escalation(wd):
+    emitter = RecordingEmitter()
+    client = RoutingClient(intake=[{**INTAKE, "confidence_score": 0.2}])
+
+    result = run_agent_task("???", client, wd, REG, emitter=emitter)
+
+    assert result["status"] == "needs_human_review"
+    assert emitter.stages == [
+        "session_started",
+        "intake_started", "intake_low_confidence", "analysis_failed",
+        "human_review",
+    ]
+
+
+def test_progress_events_for_rejected_plan_then_replanning(wd):
+    emitter = RecordingEmitter()
+    client = RoutingClient(intake=[INTAKE], analysis=[PLAN, PLAN], harness=[HARNESS] * 2,
+                           review=[REJECT, APPROVE], execution=exec_turns("new"), verify=[MET])
+
+    result = run_agent_task("fix a.py", client, wd, REG, emitter=emitter)
+
+    assert result["status"] == "completed"
+    assert emitter.stages.count("harness_started") == 2
+    assert "plan_rejected" in emitter.stages
+    assert emitter.stages.index("plan_rejected") < emitter.stages.index("replanning")
+    assert emitter.stages.index("replanning") < emitter.stages.index("plan_approved")

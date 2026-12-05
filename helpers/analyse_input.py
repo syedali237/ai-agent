@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import config
+from helpers.events import NullEmitter, ProgressEmitter, ProgressEvent
 from helpers.json_utils import call_validated
 from helpers.session_memory import SessionMemory, SessionState
 
@@ -211,18 +212,33 @@ Only code_addition, refactor and testing steps may write files; research, design
     return plan
 
 
-def run_analysis(user_prompt: str, session_id: str, memory: SessionMemory, client) -> Dict[str, Any]:
+def run_analysis(user_prompt: str, session_id: str, memory: SessionMemory, client,
+                 emitter: Optional[ProgressEmitter] = None) -> Dict[str, Any]:
     """Intake + analysis, driving the session state machine.
 
     Returns {"status": "analyzed", "task": ..., "plan": ...} or
     {"status": "needs_human_review", "reason": ...}. Never raises on model/schema errors.
     """
+    emitter = emitter or NullEmitter()
     try:
+        emitter.emit(ProgressEvent("intake_started", "Understanding request...", "start",
+                                   session_id=session_id))
         task = intake_task(user_prompt, session_id, memory, client)
         if confidence_policy(task.confidence_score) == "human_review":
+            emitter.emit(ProgressEvent("intake_low_confidence", "Request needs clarification", "warn",
+                                       session_id=session_id,
+                                       detail=f"intake confidence {task.confidence_score:.2f} is below {CONFIDENCE_MIN}"))
             raise AnalysisError(f"intake confidence {task.confidence_score} below {CONFIDENCE_MIN}")
+        emitter.emit(ProgressEvent("intake_complete", "Task understood", "ok", session_id=session_id,
+                                   data={"confidence": task.confidence_score}))
+        emitter.emit(ProgressEvent("analysis_started", "Analyzing task...", "start",
+                                   session_id=session_id))
         plan = analyze_task(task, memory, client)
+        emitter.emit(ProgressEvent("analysis_complete", "Plan created", "ok", session_id=session_id,
+                                   data={"steps": len(plan["substeps"])}))
     except (AnalysisError, ValueError) as e:
+        emitter.emit(ProgressEvent("analysis_failed", "Analysis failed", "error", session_id=session_id,
+                                   detail=str(e)))
         memory.transition(session_id, SessionState.NEEDS_HUMAN_REVIEW)
         return {"status": "needs_human_review", "reason": str(e)}
 
